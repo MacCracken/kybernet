@@ -312,12 +312,12 @@ fn _ad_own(root, full, kind, who) {
 # is udev's job, and this is not a udev. A missing node is reported, not a failure:
 # a board can boot without a framebuffer, and the compositor then fails on its own.
 #
-# /dev/console goes to the interactive user's group (unreleased, after 1.12.0). argonaut
+# /dev/console goes to the interactive user's group (1.13.0). argonaut
 # runs agnoshi as 1000:1000 with /dev/null on its stdio (standing rule 20), and since
 # agnoshi 2.1.2 a session started that way opens /dev/console itself, with O_NOCTTY: a
-# plain process, no controlling terminal. A 0600 console refused it with EACCES. Nothing
-# else reads the console while a service runs: kybernet's emergency prompt reads it
-# only before the service waves or after every service failed to start.
+# plain process, no controlling terminal. A 0600 console refused it with EACCES. The
+# emergency prompt and the recovery shell read the same terminal, so kybernet stops
+# whatever holds this group before either (main.cyr, console_sessions_stop).
 var AD_DEV_MODE = 432;      # 0660
 
 # Grant the node at `full` to `gid`. 1 when granted, 0 when it is not there, -1 when

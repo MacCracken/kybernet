@@ -79,6 +79,31 @@ fn _kyb_join_cgroup(svc_def) {
     return 0;
 }
 
+# 1 when a service has the interactive user's group, as its primary or a supplementary
+# one, so agnos-init's grant lets it open /dev/console (1.13.0). Its uid is not asked: a
+# root service in that group counts too. One outside it can open the console as well, as
+# root always could, and is not what this asks: that was its config's choice, and it is
+# not a session.
+fn svc_in_console_group(sd) {
+    if (sd == 0) { return 0; }
+    if (svc_def_gid(sd) == AGNOS_ID_USER) { return 1; }
+    var groups = svc_def_groups(sd);
+    if (groups == 0) { return 0; }
+    for (var i = 0; i < vec_len(groups); i = i + 1) {
+        if (vec_get(groups, i) == AGNOS_ID_USER) { return 1; }
+    }
+    return 0;
+}
+
+# 1 when a service's process has ended and nobody has reaped it. Its pid stays in the
+# record until the reactor's next sweep, so the pid alone does not say that it runs. The
+# pidfd argonaut holds turns readable at the exit, and a look at it leaves the exit for
+# the sweep to reap. With no pidfd (Linux before 5.3) the answer is 0. 1.13.0.
+fn svc_has_exited(ms) {
+    if (fd_wait_ready(proc_table_pidfd(svc_def_name(managed_svc_def(ms))), 0, 0) == 1) { return 1; }
+    return 0;
+}
+
 fn kyb_pre_exec(svc_def) {
     if (svc_def == 0) { return 0; }
 

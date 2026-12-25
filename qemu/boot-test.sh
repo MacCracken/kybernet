@@ -202,16 +202,20 @@ if _initramfs_stale; then
     echo "$KERNEL" > "${SCRIPT_DIR}/.harness-kernel"
 fi
 
-# argonaut needs KVM (sakshi invariant-TSC); kybernet's transitive
-# pull-in of agnostik+libro brings sakshi too, so we inherit that
-# requirement. /dev/kvm readability gate matches argonaut's harness.
+# KVM is for the boot budget: under TCG the span below measures the emulator. Until
+# 1.13.0 a CPU without an invariant TSC, which is every TCG guest and any VM that does
+# not pass the bit through, also ended PID 1 at sakshi's first event. sakshi 2.6 reads
+# its reference clock there instead. Every pass but the minimal board's asks for the
+# bit, as real hardware has it; that one boots without it and checks that it did.
 ACCEL_FLAGS="-cpu host,+invtsc -enable-kvm"
+NO_INVTSC_FLAGS="-cpu host,invtsc=off -enable-kvm"
 if [ ! -r /dev/kvm ]; then
-    echo "WARNING: /dev/kvm not readable — running under TCG."
-    echo "  sakshi clock_init will panic on missing invariant TSC; this run will fail."
+    echo "WARNING: /dev/kvm not readable — running under TCG, which is several times slower."
+    echo "  The boot budget will not hold unless BUDGET_MS and the timeout (\$2) are raised."
     echo "  Add yourself to the 'kvm' group (Arch: usermod -aG kvm \$USER + relog)"
     echo "  or run as root."
-    ACCEL_FLAGS="-cpu max,+invtsc"
+    ACCEL_FLAGS="-cpu max"
+    NO_INVTSC_FLAGS="-cpu max"
 fi
 
 INIT_SIZE=$(wc -c < "${PROJECT_DIR}/build/kybernet")
@@ -365,18 +369,12 @@ _skip_or_fail() {
 # ⚠ QEMU DOES NOT FAIL ON A CPU FEATURE IT CANNOT PROVIDE — IT WARNS AND BOOTS.
 # `-cpu host,+invtsc` with invtsc unavailable prints
 #   qemu-system-x86_64: warning: host doesn't support requested feature: ...
-# on stderr and continues. sakshi's _sk_clock_init then reads CPUID 0x80000007
-# EDX bit 8, finds it clear, and _sk_clock_panic's with exit 75 — so PID 1 dies
-# before phase 1 and the operator gets a wall of "missing marker" lines with
-# nothing anywhere pointing at the CPU flag. The warning IS in $LOG, but the
-# display pipeline greps only kybernet/phase/panic lines and drops it, and no
-# assertion looked for it. Nested virtualisation is where this bites, and CI
-# runs nested. Checked here, before the markers, so it is the FIRST thing said.
+# on stderr and continues, and the display pipeline above drops the line. The run is
+# then not the one asked for, so it fails here, before the markers. Until 1.13.0 PID 1
+# also died on such a CPU, and the markers below all went missing with it.
 if grep -aq "doesn't support requested feature" "$LOG" 2>/dev/null; then
     echo "  FAIL: qemu could not provide a requested CPU feature:"
     grep -a "doesn't support requested feature" "$LOG" | head -3 || true
-    echo "        If that is invtsc, sakshi's clock init panics (exit 75) before"
-    echo "        phase 1 — every 'missing marker' below follows from this alone."
     fail=1
 fi
 
@@ -395,6 +393,7 @@ for marker in \
     "kybernet:   completed (oneshot): kyb-svc" \
     "kybernet: boot: skipped (not applicable): Start udev device manager" \
     "kybernet:   started: kyb-live" \
+    "kybernet:   completed (oneshot): kyb-id-relay" \
     "kybernet: removed service cgroups: 39"; do
     if grep -aqF "$marker" <<< "$RUNTIME_OUT"; then
         echo "  OK: $marker"
@@ -662,8 +661,8 @@ fi
 # /proc/self/status and records the Uid/Gid lines, so the value is observed
 # from inside the dropped child.
 #
-# It cannot report directly: /dev/console is 0600 root, which is exactly the
-# point — a non-root service has genuinely lost that access. It writes to
+# It cannot report directly: /dev/console is root's, and since 1.13.0 group 1000's,
+# which is exactly the point — this uid has genuinely lost that access. It writes to
 # /dev/shm (tmpfs mode=1777) and a root reader with an explicit depends_on
 # surfaces it. The dependency is load-bearing, not decoration: without it the
 # wave order is whatever the resolver produces and the reader can run first
@@ -1670,6 +1669,215 @@ else
         fi
     done
 fi
+
+# ============================================================
+# Minimal-board gate (1.13.0) — argonaut's own BOOT_MINIMAL services, and a console
+# shell that somebody types into.
+#
+# The config names a boot mode and no service, so what runs is the built-in set: daimon,
+# agnos-init, then agnoshi. ⚠ THE ORDER IS THE PROPERTY. agnoshi
+# runs as 1000:1000 with /dev/null on its stdio and opens /dev/console itself, and only
+# agnos-init's grant lets it: without agnos-init in the set (argonaut 1.20.0), or before
+# it has run, the open is EACCES and there is no prompt. The stand-in does what agnoshi
+# does and nothing more (qemu/svc-fixture.cyr); a prompt and the typed line coming back
+# say that the console works both ways for that uid.
+#
+# daimon's ready_check connects to 127.0.0.1:8090, and its boot stage is required. With
+# the loopback interface down, as the kernel leaves it, it cannot pass, and the board
+# opened the emergency shell on the console agnoshi was using.
+#
+# The line is typed when the prompt is in the log, not after a fixed wait.
+#
+# Its CPU has no invariant TSC, checked from inside the guest, as on a VM that does not
+# pass the bit through. sakshi before 2.6 ended PID 1 there.
+# ============================================================
+# Boot $1 with the CPU flags $2 and the log $3, and type on its console. The rest comes
+# in threes: a string, seconds, a line. The line is typed that long after the string is
+# in the log. One deadline for the whole boot: a boot that never shows a string still
+# gets its line, at the timeout.
+_console_boot() {
+    local img="$1" cpu="$2" log="$3"
+    shift 3
+    (
+        _t=0
+        while [ $# -ge 3 ]; do
+            while [ "$_t" -lt $((TIMEOUT * 10)) ] && ! grep -aqF "$1" "$log"; do
+                sleep 0.1
+                _t=$((_t + 1))
+            done
+            sleep "$2"
+            printf '%s\n' "$3"
+            shift 3
+        done
+        sleep 2
+    ) | timeout "$TIMEOUT" qemu-system-x86_64 \
+        -kernel "$KERNEL" -initrd "$img" \
+        -append "console=ttyS0 panic=5 rdinit=/sbin/init kybernet.harness=loop loglevel=3" \
+        $cpu -m 512M -nographic -no-reboot -monitor none \
+        -serial stdio > "$log" 2>&1 || true
+}
+MIN_INITRD="${SCRIPT_DIR}/initramfs-minimal.cpio.gz"
+echo ""
+echo "=== minimal-board gate (built-in services, console shell) ==="
+if [ ! -f "$MIN_INITRD" ]; then
+    _skip_or_fail "no minimal-board fixture (argonaut's built-in services are ungated)"
+else
+    MIN_LOG=$(mktemp /tmp/kybernet-minimal.XXXXXX.log)
+    _console_boot "$MIN_INITRD" "$NO_INVTSC_FLAGS" "$MIN_LOG" 'kyb-session> ' 0 'typed-at-the-console'
+    MIN_OUT=$(cat -v "$MIN_LOG" | tr '\r' '\n')
+    _assert_no_panic "$MIN_OUT" "minimal board"
+    for want in \
+        'kybernet: loopback interface up' \
+        'completed (oneshot): agnos-init' \
+        'started: daimon' \
+        'started: agnoshi' \
+        'ST[agnoshi]-NONSTOP-TSC=0' \
+        'ST[agnoshi]-FD0=/dev/null' \
+        'ST[agnoshi]-Uid=1000 1000 1000 1000' \
+        'ST[agnoshi]-Gid=1000 1000 1000 1000' \
+        'kyb-session> ' \
+        'ST[agnoshi]-TYPED=typed-at-the-console' \
+        'kybernet: shutdown'; do
+        if grep -aqF "$want" <<< "$MIN_OUT"; then
+            echo "  OK: minimal board: $want"
+        else
+            echo "  FAIL: minimal board: no $want"
+            echo "$MIN_OUT" | grep -aE 'loopback|agnos-init|daimon|agnoshi|emergency' | head -8 || true
+            fail=1
+        fi
+    done
+    for unwanted in 'FAILED to start' 'ENTERING EMERGENCY MODE'; do
+        if grep -aqF "$unwanted" <<< "$MIN_OUT"; then
+            echo "  FAIL: minimal board: present: $unwanted"
+            echo "$MIN_OUT" | grep -aF "$unwanted" | head -4 || true
+            fail=1
+        else
+            echo "  OK: minimal board: absent: $unwanted"
+        fi
+    done
+    rm -f "$MIN_LOG"
+fi
+
+# ============================================================
+# Session gate (1.13.0) — the emergency shell, on a board whose console shell is
+# already running.
+#
+# The minimal board with no daimon. Its stage is required and is judged after the
+# service waves, so agnoshi, uid 1000, is running by then and reads the console. ⚠ A LINE
+# GOES TO WHOEVER HAS WAITED LONGER, and that was the session: it read the password.
+# kybernet stops it before it prompts, and starts it again when the recovery shell has
+# exited and the boot goes on.
+#
+# The image holds the stage back until four processes are blocked in a read of the
+# console (qemu/build-initramfs.sh says who), and the gate requires that report and the
+# session's prompt before the stop. Without them the stop came before agnoshi had opened
+# the console, and the gate said nothing about a read.
+#
+# Four services of that group are running and each needs the one before it. The gate
+# requires the whole order: dependents stop first, and come back last. argonaut refuses a
+# start whose dependency is down, and nothing tries it again. A fifth has exited, which
+# only the kernel knows yet. It must be in neither list, and the reactor must reap it
+# once the boot goes on.
+#
+# Two boards. One asks for a password: it must reach the prompt. The other does not, and
+# there kybernet stops the session on another path. On both a line typed at the recovery
+# shell must reach that shell. Whoever is left over reads either line first and prints
+# it, or takes it and leaves the shell waiting.
+#
+# The password is typed 2 s after the prompt, which is written before echo goes off.
+# ============================================================
+_session_gate() {
+    local label="$1" initrd="$2" log out before want unwanted got
+    shift 2
+    if [ ! -f "$initrd" ]; then
+        _skip_or_fail "no failed-daimon fixture [$label] (who reads the console beside the emergency shell is ungated)"
+        return 0
+    fi
+    log=$(mktemp /tmp/kybernet-session.XXXXXX.log)
+    _console_boot "$initrd" "$ACCEL_FLAGS" "$log" "$@"
+    out=$(cat -v "$log" | tr '\r' '\n')
+    _assert_no_panic "$out" "session, $label"
+    local wants=(
+        'FAILED to start: daimon'
+        'started: agnoshi'
+        'completed (oneshot): kyb-once'
+        'started: kyb-short'
+        'started: kyb-con-a'
+        'console session stopped: agnoshi'
+        'emergency shell started'
+        'ST[emergency-shell]-TYPED=typed-in-recovery'
+        'ST[emergency-shell]-DONE=1'
+        'console session started again: agnoshi'
+        'kybernet: shutdown')
+    # TYPED= is the session itself, CHILD-TYPED= what it or a finished service left behind.
+    local unwanteds=('ST[agnoshi]-TYPED=' '-CHILD-TYPED=')
+    if [ "$label" = "password" ]; then
+        wants+=('emergency shell: authenticated')
+        unwanteds+=('hunter2')
+    fi
+    for want in "${wants[@]}"; do
+        if grep -aqF "$want" <<< "$out"; then
+            echo "  OK: session [$label]: $want"
+        else
+            echo "  FAIL: session [$label]: no $want"
+            echo "$out" | grep -aE 'daimon|agnoshi|emergency|Password|kyb-' | head -12 || true
+            fail=1
+        fi
+    done
+    before="${out%%console session stopped*}"
+    for want in 'kyb-session> ' 'ST[kyb-watch]-CONSOLE-READERS=4'; do
+        if grep -aqF "$want" <<< "$before"; then
+            echo "  OK: session [$label]: before the stop: $want"
+        else
+            echo "  FAIL: session [$label]: not before the stop: $want (nothing was reading the console)"
+            fail=1
+        fi
+    done
+    for unwanted in "${unwanteds[@]}"; do
+        if grep -aqF -e "$unwanted" <<< "$out"; then
+            echo "  FAIL: session [$label]: present: $unwanted (another reader took the line, or it echoed)"
+            echo "$out" | grep -aF -e "$unwanted" | head -3 || true
+            fail=1
+        else
+            echo "  OK: session [$label]: absent: $unwanted"
+        fi
+    done
+    # Nobody else either: not the root service outside the group, nor the two that had
+    # finished.
+    want='stopped: kyb-con-a, stopped: kyb-con-b, stopped: kyb-con-c, stopped: agnoshi, '
+    want+='started again: agnoshi, started again: kyb-con-c, started again: kyb-con-b, started again: kyb-con-a, '
+    got=$(grep -aoE 'console session (stopped|started again): [a-z-]+' <<< "$out" \
+        | sed 's/^console session //' | tr '\n' ',' | sed 's/,/, /g' || true)
+    if [ "$got" = "$want" ]; then
+        echo "  OK: session [$label]: the running ones stop dependents first and start again dependencies first"
+    else
+        echo "  FAIL: session [$label]: the wrong services were stopped and started again, or in the wrong order"
+        echo "        want: $want"
+        echo "        got:  $got"
+        echo "$out" | grep -aF 'FAILED to start again' | head -4 || true
+        fail=1
+    fi
+    got=$(grep -aoE 'service exited: [a-z-]+' <<< "${out##*emergency shell exited}" | tr '\n' ',' || true)
+    if [ "$got" = "service exited: kyb-short," ]; then
+        echo "  OK: session [$label]: the reactor reaps the one that had exited, and no other"
+    else
+        echo "  FAIL: session [$label]: after the recovery shell the reactor reaped: ${got:-nothing}"
+        fail=1
+    fi
+    if grep -aqF 'kyb-session> ' <<< "${out##*emergency shell exited}"; then
+        echo "  OK: session [$label]: it prompts again after the recovery shell"
+    else
+        echo "  FAIL: session [$label]: no prompt after the recovery shell"
+        fail=1
+    fi
+    rm -f "$log"
+}
+echo ""
+echo "=== session gate (an emergency shell beside a console session) ==="
+_session_gate "password" "${SCRIPT_DIR}/initramfs-session.cpio.gz" \
+    'Password: ' 2 'hunter2' 'kyb-recovery> ' 0 'typed-in-recovery'
+_session_gate "no password" "${SCRIPT_DIR}/initramfs-session-open.cpio.gz" \
+    'kyb-recovery> ' 0 'typed-in-recovery'
 
 # ============================================================
 # TPM board gate (1.11.0) — swtpm: attestation, PCR 15, a sealed LUKS2 token, and

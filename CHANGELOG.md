@@ -7,50 +7,213 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
-## [Unreleased]
+## [1.13.0] — 2026-12-24
 
-**The console, to the interactive user's group.** Nothing owns the terminal. agnoshi 2.1.2 runs a
-session started with `/dev/null` on stdin and stdout (standing rule 20) on `/dev/console`, which it
-opens itself with `O_NOCTTY`, as a plain process with no controlling terminal. As 1000:1000 (argonaut
-1.20.0) it needs a console that uid can open, and devtmpfs makes it `root:root 0600`.
+**A minimal board gives you a shell.** argonaut's own BOOT_MINIMAL services, daimon and the console
+agnoshi, had never been booted by any gate. Booted on 1.12.0, that board opens the emergency shell:
+nothing raised the loopback interface, so daimon's ready check could not reach `127.0.0.1`, and
+daimon's boot stage is required. With that repaired there was still no prompt: the console belongs to
+root while agnoshi runs as 1000:1000, so agnoshi exited and was restarted, over and over. Both are
+repaired, and both boot gates boot that board now and type into its shell.
+
+**cyrius 6.7.18 → 6.7.24, argonaut 1.20.0 → 1.21.0, libro 2.11.3 → 2.15.0, sigil 3.13.15 → 3.14.8 and
+agnostik 2.0.0 → 2.0.1.** With them kybernet boots on a CPU without an invariant TSC, PID 1 waits for
+no random bytes, and the x86_64 binary is half its size: 1,143,360 → 561,632 B.
+
+Suite 1096 → 1123 (aarch64 1091 → 1118). Harness 200 → 257, aarch64 boot gate 258 → 316.
+
+### ⚠ Check before you upgrade
+
+- **More documents are refused as config.json.** bayan 1.11.7 refuses a raw control byte inside a string
+  (a tab or a line break, for example), text that is not UTF-8, and a number too large for a
+  floating-point value, such as `1e400`. It took all three before. A refused config.json is "present
+  but unusable" (standing rule 30): defaults at boot, loudly, and the running config kept on SIGHUP.
+  The log line says `not valid JSON`.
+- **An integer past 64 bits no longer refuses the whole document.** It is a value of the wrong type
+  now. As a limit it refuses the service, as any limit of the wrong type does.
+- **A minimal board runs agnos-init, and its agnoshi depends on it.** If the directory layout cannot be
+  made, agnoshi is not started. A device that cannot be granted is reported and stops nothing.
+- **Group 1000 can open `/dev/console`** once agnos-init has run (below).
+
+### Added — the loopback interface
+
+- **kybernet raises `lo` at boot**, as phase 3c, before any service starts (`src/lib/loopback.cyr`). The
+  kernel makes the interface and leaves it down, and nothing else on an AGNOS board raised it, so
+  `127.0.0.1` answered ENETUNREACH. Every health check and ready check of a service that listens there
+  failed. daimon's is one: it connects to port 8090, its boot stage is required, and so the board
+  opened the emergency shell. systemd's PID 1 does the same job.
+- A failure is a warning with its errno, on the console and in dmesg, and the boot goes on: a kernel
+  without IPv4 has no loopback. An interface that is up already is left alone.
 
 ### Added — agnos-init grants /dev/console
+
+Nothing owns the terminal. agnoshi 2.1.2 runs a session started with `/dev/null` on stdin and stdout
+(standing rule 20) on `/dev/console`, which it opens itself with `O_NOCTTY`, as a plain process with no
+controlling terminal. As 1000:1000 (argonaut 1.20.0) it needs a console that uid can open, and devtmpfs
+makes it `root:root 0600`.
 
 - **`agnos_devices_grant` gives `/dev/console` to group 1000, mode 0660**, owner left root. This is
   the same `_ad_grant_node` path as `/dev/fb0` and `/dev/input/event*`: the node must be a
   character device itself, and a missing one is reported, not a failure.
-  - `AD_GID_USER = 1000` is agnoshi's gid in argonaut's default services.
-    `test_agnos_identity_contract` now fails if the two disagree.
-- **Nothing else reads the console while a uid-1000 process can.** kybernet's emergency prompt reads
-  it only from `drop_to_emergency`, and that runs in three places:
-  - the edge pre-flight (phase 6c), before any service;
-  - a failed boot stage (phase 7), before any service;
-  - after every service failed to start, so no agnoshi is running.
+- `AD_GID_USER = 1000` is agnoshi's gid in argonaut's default services.
+  `test_agnos_identity_contract` fails if the two disagree.
+- **argonaut 1.21.0 runs agnos-init on a minimal board too**, before agnoshi. 1.20.0 ran it on a desktop
+  only, so nothing granted a minimal board's console.
+- **kybernet stops a console session before the emergency prompt, and starts it again after.** With the
+  grant alone, the session could read the emergency password: the service waves run before the required
+  service stages are judged, so when daimon's stage fails, agnoshi has been started and reads the
+  terminal the prompt is about to use, and the line typed at `Password: ` goes to it. `drop_to_emergency`
+  now stops every running service that has group 1000, as its primary or a supplementary group, and what
+  it forked, before the prompt and before a recovery shell that asks for no password. When the recovery
+  shell exits and the boot goes on, they are started again. A board with no credential opens no shell
+  and keeps its session. Without a session to stop (an edge refusal, phase 6c) nothing changes.
+  - They stop in the reverse of the order they were started in, and start again in that order. argonaut
+    refuses a start whose dependency is not running and nothing tries it again, so a service that needs
+    another of them would otherwise stay down until the next boot.
+  - A service of that group that has already exited is not stopped and not run a second time. Its exit is
+    left for the reactor, which applies its restart policy when the boot goes on. What it left running,
+    or a finished oneshot did, is killed.
+  - A root service in that group is stopped like the rest. One outside it can open the console too, as
+    root always could, and is not stopped.
 
-### Tests
+### Fixed, by the new pins
 
-- **Suite 1096 → 1098:**
-  - The contract assertion above.
-  - A regular file where `/dev/console` belongs is left alone, not chmod'd.
-- **aarch64 exec gate:** 1,093 assertions, floor 1,091.
-- **Harness, both arches.** These checks are written but **not run here**: building the image needs
-  sudo, and the TPM pass needs swtpm.
-  - The `kyb-agnos-dirs` observer stats `/dev/console` and expects `other 0660 0:1000`.
-  - A new `kyb-grant-user` probe has agnoshi's identity, 1000:1000 with no groups. It runs Uid/Gid
-    1000 and opens the console `=OK`.
-  - The `kyb-nogrant` control arm (900:900, no groups) is refused it with `ERRNO=13`.
-  - The relay carries the fifth probe.
-  - Per standing rule 27, `services parsed` moves from 39 to 40 (aarch64 38 → 39), and
-    `removed service cgroups` from 38 to 39 (aarch64 37 → 38).
-- **`svc-fixture`'s `open` probe passes `O_NOCTTY`.** The probe is a session leader, and without it,
-  opening the console would make it the probe's controlling terminal.
+- **kybernet boots without an invariant TSC.** sakshi before 2.6 ended the process at its first event on
+  such a CPU, which in PID 1 is a kernel panic. That is every guest under QEMU's software engine and
+  any virtual machine that does not pass the bit through. 1.12.0 panics on both; this release boots.
+  The x86_64 minimal-board pass runs without the bit and checks from inside the guest that it is missing.
+- **PID 1 waits for no random bytes.** libro's `uuid_v4` names every audit record, and it drew with
+  `getrandom(…, 0)`, which waits until the kernel's random pool is seeded. On a board with no hardware
+  RNG and no firmware seed the first service start paid for that. It draws with `GRND_INSECURE` since
+  libro 2.11.4. On the seed-starved aarch64 boot, under emulation, the first service start takes
+  150 ms where it took 1,053, and the kernel never has to seed the pool at all. libro no longer
+  exits 74 when the draw fails, which in PID 1 was a panic. This closes the roadmap's item.
+- **bayan's Unicode tables are out of the binary.** They cost PID 1 about 284 KB it never read. sigil 3.14.0
+  stopped its bundles requiring bayan, and cyrius drops globals that only dead code names since 6.7.21.
+  This closes the roadmap's item too.
+- **What argonaut keeps between calls, the table of processes it signals among it, no longer lives on the
+  caller's heap** (1.21.0). kybernet never took that heap back, so it was not affected.
+- **For `audit_persist` boards (off by default):** a refused disk write no longer costs the log at the next
+  boot (argonaut 1.21.0). A new audit database is created 0600 (patra 1.17).
 
-### Not done here
+### Changed
 
-- **argonaut 1.20.0 runs agnos-init in BOOT_DESKTOP only**, so on a BOOT_MINIMAL board nothing
-  grants the console yet, and agnoshi exits 1 with EACCES. argonaut's unreleased tree adds it to
-  BOOT_MINIMAL. kybernet takes that when it moves its argonaut pin to the tag, which is the
-  roadmap's Gated item.
+- **Pins:**
+
+  | | 1.12.0 | 1.13.0 | via |
+  |---|---|---|---|
+  | cyrius | 6.7.18 | **6.7.24** | `[package].cyrius` |
+  | argonaut | 1.20.0 | **1.21.0** | `[deps.argonaut]` |
+  | libro | 2.11.3 | **2.15.0** | `[deps.libro]` |
+  | sigil | 3.13.15 | **3.14.8** | `[deps.sigil]` |
+  | agnostik | 2.0.0 | **2.0.1** | `[deps.agnostik]` |
+  | patra | 1.16.6 | **1.17.3** | stdlib fold, and libro's pin |
+  | sakshi | 2.5.10 | **2.7.1** | stdlib fold |
+  | bayan | 1.11.1 | **1.11.7** | stdlib fold |
+
+  `cyrius.lock` is resolved from scratch: 80 files (84 before) and 5 commit pins, each the commit its tag
+  names on GitHub.
+- ⚠ **sigil stays at 3.14.8 on purpose.** From 3.14.9 on, `dist/sigil-mldsa.cyr` and `dist/sigil-tpm.cyr` both
+  declare the constant `_SIGIL_LOG_MAX`, and cyrius refuses a program that includes both, as kybernet does.
+  sigil 3.16.2 has repaired it and needs cyrius 6.8, so it comes with that move. libro pins 3.14.9 and
+  argonaut 3.14.10; the resolve prints a note for each.
+- **Module-scope buffers have the size they say.** A global `var X[N]` holds N eight-byte slots, not N bytes
+  (standing rule 2), and eleven in `eventloop.cyr`, `log.cyr`, `mount.cyr`, `notify.cyr` and
+  `restart_queue.cyr` were sized in bytes, so each took eight times what it used. They are typed now
+  (`u8[…]`, `i64[…]`). None was too small, and no behaviour changes.
+- **The `LICENSE` notice says "version 3 of the License only"**, as the manifest always did. It said "or (at your
+  option) any later version".
+
+### Tests and gates
+
+- **A pass of its own for the minimal board, on both arches.** The config names a boot mode and no service, so
+  argonaut's built-in set runs: daimon, agnos-init, then agnoshi. A fixture stands in for daimon and one
+  for agnoshi. The second does what agnoshi does: started as 1000:1000 with `/dev/null` on its stdio, it opens
+  the console, prompts and reads a line. The gate types the line when it sees the prompt and requires
+  the shell to have read it. With loopback down it fails at `started: daimon`.
+  - Booted once by hand on x86_64 with the released daimon 2.5.6 and agnoshi 2.2.0 in their place: daimon was
+    ready in 0.2 s, agnoshi came up with its prompt on the console and answered the lines typed there, and the
+    board shut down cleanly.
+- **`kyb-grant-user` and the console's owner and mode, on both arches.** The probe has agnoshi's identity, 1000:1000
+  with no groups, and opens the console. The control arm, 900:900 with no groups, is refused with EACCES.
+- **A pass for the emergency shell beside a console session, on both arches.** Two minimal boards with no
+  daimon, one that asks for a password and one that does not. Each holds daimon's stage back until four
+  processes are blocked in a read of the console: agnoshi, a child it left in a session of its own, and
+  one each left behind by a oneshot and by a `simple` service that have finished. The gate requires that,
+  then the stop. The password must reach the prompt, and a line typed at the recovery shell must reach
+  that shell. Four running services, agnoshi and three that need it one after the other, must stop last
+  to first and start again first to last. No other service may be stopped or started, the reactor must
+  reap the `simple` one that had exited and nothing else, and the session must prompt again.
+  - Seventeen changes to the stop and the start, each built on its own, turn the x86_64 pass red: (1) no
+    stop before the prompt, (2) no stop before a shell without a password, (3) no kill of what was left
+    behind, (4) a kill only where the service still ran, (5) no stop of the service's own process, (6) no
+    check of the group, (7) no look at supplementary groups, (8) root services left out, (9) no check for
+    a pid, (10) a pid taken for a running service, (11) every service taken for an exited one, (12) that
+    question asked between the stops and not before the first, (13) a stop in the first order, (14) a
+    start in the last order, (15) both in the order of the hash, which one board of two got right by
+    chance, (16) no start afterwards, (17) only running services remembered. With 1, 3 and 4 a process
+    that is not the prompt reads the password and prints it. On aarch64, 3, 9, 10 and 14 were built too,
+    and turn that pass red.
+  - Booted once by hand on x86_64 with the released agnoshi 2.2.0 as the session, blocked in its read:
+    it was stopped, the password opened the recovery shell, and it prompted again and answered a line
+    after that.
+- **A loopback interface that cannot be raised, on aarch64.** The intact edge board's PID 1 boots without
+  CAP_NET_ADMIN. The warning must carry its errno on the console and in dmesg, and the boot must go on.
+- **Suite +27:** nine on who is in the console's group, eight on what config.json may hold, five on
+  telling that a service has exited, three on the loopback interface, one on the group id and one on the
+  console grant.
+- **The aarch64 boot must never seed the kernel's random pool.** The gate asserted that the pool was seeded after
+  phase 1, so it held the wait in place. The boot is still starved, and a pool seeded at any time now
+  means that something waited.
+- **`kyb-hup` waits until PID 1 has taken a SIGHUP before it sends the next.** It paced them by a timer, and on a
+  loaded host several merged into one, so the reload gate could fail with nothing wrong.
+- **The bench gate can compare across a toolchain move.** Its same-machine A/B builds each tree with the cyrius
+  that tree pins, and installs a missing one beside the active version. It refused two pins before, so a
+  release that moved the pin and drew a flag could not pass in CI.
+- **"10 failed" no longer counts as passed.** CI, `release.yml` and `scripts/aarch64-exec-gate.sh` looked for
+  `0 failed` in the summary line, which ten failures hold as well.
+- **`scripts/aarch64-exec-gate.sh` reports the suite's real exit status.** It said "exited 0" for every crash.
+- **CI's scan for buffers of 64 KB or more reads every array declaration in `src/`.** It read
+  `var X[digits]` alone, so a typed array such as `u8[100000]`, or a size with a name, went by without a
+  word, and it took a module-scope slot for one byte, not eight. It counts bytes now, resolves the
+  constants `src/` declares, and fails on a size it cannot work out and on a scan that reads nothing. One
+  buffer in the tree is that large, and it is named in the step: agnos-init's 64 KiB for `/etc/passwd`.
+- **CI and the release download the cyrius installer first and then run it**, so a failed download stops the
+  step. Piped into `sh`, an empty script exits 0.
+- **`release.yml` cannot drop the aarch64 binaries on a passing blip.** One failed run followed by one that
+  passed would have published a release without them, blaming a compiler defect fixed in cyrius 6.5.36.
+- `src/test.cyr`, `src/bench.cyr` and a fixture end in `SYS_EXIT`, not a literal 60.
+
+### Binary
+
+| | 1.12.0 | 1.13.0 | |
+|---|---:|---:|---:|
+| kybernet x86_64 | 1,143,360 | **561,632** | −51% |
+| kybernet aarch64 | 2,736,272 | **1,737,168** | −37% |
+| agnos-init x86_64 | 570,288 | **71,672** | −87% |
+| agnos-init aarch64 | 2,593,408 | **1,640,432** | −37% |
+
+On x86_64 the data segment of kybernet falls from 508,128 to 32,824 B in the file and the code from 633,600 to
+528,136.
+
+### Performance
+
+The 56 benchmarks, 1.12.0's code on its own pins against this release, 14 alternating rounds on one machine,
+the smallest of each:
+
+| Bench (ns) | 1.12.0 | 1.13.0 |
+|---|---:|---:|
+| `memset(128 bytes)` | 372 | 41 |
+| `memcpy(128 bytes)` | 417 | 52 |
+| `hashmap(3 set+4 get/has)` | 2,231 | 666 |
+| `cgroup_file (5-file burst, per call)` | 257 | 89 |
+| `str_builder(3 segments)` | 637 | 289 |
+| `seccomp_basic_service+build` | 4,871 | 2,418 |
+| `is_mounted(/proc, 2KiB fixed table)` | 8,593 | 4,835 |
+| `emerg_cred_parse (v1 record)` | 3,044 | 2,089 |
+| `drop_caps(non-root err)` | 544 | 561 |
+
+53 of the 56 are faster. The other three are system calls and are within 3.1% (the last row is the worst).
 
 ## [1.12.0] — 2026-11-02
 

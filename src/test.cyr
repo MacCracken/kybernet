@@ -15,6 +15,7 @@ include "src/lib/reaper.cyr"
 include "src/lib/privdrop.cyr"
 include "src/lib/mount.cyr"
 include "src/lib/cgroup.cyr"
+include "src/lib/loopback.cyr"
 include "src/lib/eventloop.cyr"
 include "src/lib/notify.cyr"
 include "src/lib/seccomp.cyr"
@@ -2140,6 +2141,51 @@ fn test_agnos_identity_contract() {
       "contract: agnoshi runs as the group agnos-init grants /dev/console to");
     assert_eq(svc_def_delegate(dm), 1, "contract: daimon's cgroup is delegated (it contains agents)");
     assert_eq(svc_def_uid(_ai_find(dsk, "agnos-init")), 0 - 1, "contract: agnos-init itself stays root");
+
+    # 1.13.0: what the emergency prompt stops is who that grant lets in, and no one else.
+    var min = default_services(BOOT_MINIMAL);
+    assert_eq(svc_in_console_group(_ai_find(min, "agnoshi")), 1, "console group: the minimal board's agnoshi");
+    assert_eq(svc_in_console_group(_ai_find(dsk, "agnoshi")), 1, "console group: the desktop's agnoshi");
+    assert_eq(svc_in_console_group(dm), 0, "console group: not daimon");
+    assert_eq(svc_in_console_group(comp), 0, "console group: not aethersafha, whose groups are others");
+    assert_eq(svc_in_console_group(_ai_find(min, "agnos-init")), 0, "console group: not a service with no identity");
+    var viagrp = svc_def_new(str_from("s"), str_from("s"), str_from("/bin/s"));
+    svc_def_set_ids(viagrp, 4000, 4000);
+    var extra = vec_new();
+    vec_push(extra, 44);
+    vec_push(extra, AGNOS_ID_USER);
+    svc_def_set_groups(viagrp, extra);
+    assert_eq(svc_in_console_group(viagrp), 1, "console group: a supplementary group counts");
+    svc_def_set_ids(viagrp, 0, 0);
+    assert_eq(svc_in_console_group(viagrp), 1, "console group: for root too");
+    var rootgid = svc_def_new(str_from("s"), str_from("s"), str_from("/bin/s"));
+    svc_def_set_ids(rootgid, 0 - 1, AGNOS_ID_USER);
+    assert_eq(svc_in_console_group(rootgid), 1, "console group: root with that gid and no uid of its own");
+    assert_eq(svc_in_console_group(0), 0, "console group: no definition");
+    return 0;
+}
+
+# 1.13.0 — a pid in a service's record does not say that it runs: an exit nobody has
+# reaped leaves it there. The answer comes from the process, and asking takes nothing.
+fn test_svc_has_exited() {
+    println("--- a service that has exited ---");
+    proc_table_init();
+    var sd = svc_def_new(str_from("kyb-t-exit"), str_from("s"), str_from("/bin/s"));
+    var ms = managed_svc_new(sd);
+    assert_eq(svc_has_exited(ms), 0, "exited: not when nothing was started");
+    var pid = sys_fork();
+    if (pid == 0) { sys_pause(); sys_exit(7); }
+    assert(pid > 0, "exited: fork");
+    # A failed fork is negative, and a signal to a negative pid goes to more than one process.
+    if (pid <= 0) { return 0; }
+    proc_table_insert(svc_def_name(sd), pid);
+    assert_eq(svc_has_exited(ms), 0, "exited: not while it runs");
+    sys_kill(pid, SIGKILL);
+    for (var t = 0; t < 1000 && svc_has_exited(ms) == 0; t = t + 1) { sleep_ms(5); }
+    assert_eq(svc_has_exited(ms), 1, "exited: once it has, before anyone reaps it");
+    var st[8];
+    assert_eq(sys_waitpid(pid, &st, WNOHANG), pid, "exited: and the exit is still there to reap");
+    proc_table_remove(svc_def_name(sd));
     return 0;
 }
 
@@ -3374,8 +3420,8 @@ fn test_desktop_agnos_init_contract() {
         }
     }
     assert(dep == 1, "desktop: aethersafha depends_on agnos-init");
-    # Recovery mode, which the harness boots, has no built-in agnos-init, so the
-    # harness's own service of that name is not ignored as a collision.
+    # Recovery mode, which the harness's configured services boot in, has no built-in
+    # agnos-init, so the harness's own service of that name is no collision.
     var rec = default_services(BOOT_RECOVERY);
     assert(vec_len(rec) == 0, "recovery: no built-in services, so no collision");
     return 0;
@@ -3452,6 +3498,54 @@ fn test_config_json_strictness() {
     assert_eq(json_v_parse_buf(lz, strlen(lz)), 0, "config json: a leading zero refuses the document");
     var good = "{\"boot_mode\":\"edge\",\"boot_timeout_ms\":30000}";
     assert_eq(json_v_parse_buf(good, strlen(good)) != 0, 1, "config json: a clean document still parses");
+    # bayan 1.11.7 (cyrius 6.7.24, 1.13.0) also refuses a control byte inside a string,
+    # text that is not UTF-8 and a number past the range of f64. It took all three.
+    assert_eq(_cfg_doc_with_byte(9), 0, "config json: a raw tab in a string refuses the document");
+    assert_eq(_cfg_doc_with_byte(10), 0, "config json: a raw newline in a string refuses the document");
+    assert_eq(_cfg_doc_with_byte(233), 0, "config json: a Latin-1 byte refuses the document");
+    assert_eq(_cfg_doc_with_byte(127) != 0, 1, "config json: DEL is not a control byte to JSON");
+    var utf = "{\"description\":\"caf\xc3\xa9\"}";
+    assert_eq(json_v_parse_buf(utf, strlen(utf)) != 0, 1, "config json: UTF-8 is accepted");
+    var huge = "{\"memory_max\":1e400}";
+    assert_eq(json_v_parse_buf(huge, strlen(huge)), 0, "config json: a number past f64 refuses the document");
+    # An integer past i64 used to refuse the document. It parses now, as no int, so a
+    # limit that large must be refused where it is read and not taken as unlimited.
+    var big = "{\"memory_max\":9223372036854775808}";
+    var bigr = json_v_parse_buf(big, strlen(big));
+    assert_eq(bigr != 0, 1, "config json: an integer past i64 parses");
+    assert_eq(_cfg_limit(bigr, "memory_max"), 0 - 1, "config json: and is refused as a limit");
+    return 0;
+}
+
+# The parse of {"description":"aXb"} with byte `c` for the X.
+fn _cfg_doc_with_byte(c) {
+    var doc = "{\"description\":\"aXb\"}";
+    var buf[32];
+    memcpy(&buf, doc, strlen(doc) + 1);
+    store8(&buf + 17, c);
+    return json_v_parse_buf(&buf, strlen(&buf));
+}
+
+# iface_up's answers that hold on any host. The boots prove that it raises `lo`.
+fn test_loopback() {
+    println("--- loopback (1.13.0) ---");
+    assert_eq(iface_up("kyb-none0"), 0 - KYB_ENODEV, "loopback: an interface that does not exist is reported");
+    var long[512];
+    memset(&long, 107, 511);
+    store8(&long + 511, 0);
+    assert_eq(iface_up(&long), 0 - KYB_ENODEV, "loopback: a name longer than the request is refused");
+    # The host's own flags, from sysfs: "0x9" when `lo` is up. Raising it again would
+    # need CAP_NET_ADMIN, which this suite does not have.
+    var flags[16];
+    memset(&flags, 0, 16);
+    var fd = sys_open("/sys/class/net/lo/flags", 0, 0);
+    if (fd >= 0) { sys_read(fd, &flags, 15); sys_close(fd); }
+    # The last hex digit is the one before the newline; bit 0 is IFF_UP.
+    var digit = 0;
+    if (strlen(&flags) >= 4) { digit = load8(&flags + strlen(&flags) - 2); }
+    if (digit >= 97) { digit = digit - 87; }
+    var up = digit & 1;
+    assert_eq(up == 1 && loopback_up() != 0, 0, "loopback: one that is up already needs no privilege");
     return 0;
 }
 
@@ -3483,7 +3577,7 @@ fn test_config_strings_are_cstrs() {
 }
 
 # load_config's merge, which src/test.cyr cannot reach through main.cyr and the
-# harnesses cannot reach at all: they boot `recovery`, which has no built-ins.
+# harnesses cannot reach at all: none boots a configured service beside a built-in.
 fn test_config_merge_services() {
     println("--- config merge against built-ins (1.8.3) ---");
     var root = json_v_parse(_doc3(
@@ -4546,6 +4640,7 @@ fn main() {
     test_landlock_abi_mask();
     test_sandbox_rules();
     test_config_json_strictness();
+    test_loopback();
     test_config_strings_are_cstrs();
     test_config_merge_services();
     test_emerg_classifiers_agree();
@@ -4556,9 +4651,10 @@ fn main() {
     test_reload_config_is_private();
     test_identity_keys();
     test_agnos_identity_contract();
+    test_svc_has_exited();
     test_agnos_devices_grant();
     test_cgroup_child_walk();
     return assert_summary();
 }
 var exit_code = main();
-syscall(60, exit_code);
+syscall(SYS_EXIT, exit_code);

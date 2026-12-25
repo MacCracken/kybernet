@@ -94,4 +94,4 @@ fn main(): i64 {
     return 0;
 }
 var exit_code = main();
-syscall(60, exit_code);
+syscall(SYS_EXIT, exit_code);

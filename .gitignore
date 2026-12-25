@@ -37,6 +37,12 @@
 /qemu/initramfs-quiet.cpio.gz
 /qemu/initramfs-slow/
 /qemu/initramfs-slow.cpio.gz
+/qemu/initramfs-minimal/
+/qemu/initramfs-minimal.cpio.gz
+/qemu/initramfs-session/
+/qemu/initramfs-session.cpio.gz
+/qemu/initramfs-session-open/
+/qemu/initramfs-session-open.cpio.gz
 /qemu/initramfs-tpm/
 /qemu/initramfs-tpm.cpio.gz
 /qemu/tpm-board/

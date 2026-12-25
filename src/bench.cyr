@@ -86,15 +86,15 @@ var g_log_fd = 0;
 
 fn report(name, total_ns, iterations) {
     var per_op = total_ns / iterations;
-    syscall(1, 1, "  ", 2);
-    syscall(1, 1, name, strlen(name));
-    syscall(1, 1, ": ", 2);
+    sys_write(1, "  ", 2);
+    sys_write(1, name, strlen(name));
+    sys_write(1, ": ", 2);
     print_num(per_op);
-    syscall(1, 1, " ns/op (", 8);
+    sys_write(1, " ns/op (", 8);
     print_num(iterations);
-    syscall(1, 1, " iters, ", 8);
+    sys_write(1, " iters, ", 8);
     print_num(total_ns / 1000000);
-    syscall(1, 1, " ms total)\n", 11);
+    sys_write(1, " ms total)\n", 11);
     return 0;
 }
 
@@ -1344,4 +1344,4 @@ fn main() {
 }
 
 var r = main();
-syscall(60, r);
+syscall(SYS_EXIT, r);

@@ -58,6 +58,9 @@
 # in qemu/tpm-board-aarch64.pins. It is the only pass that boots anything but the
 # Alpine kernel; its header says why.
 #
+# Pass 8 (1.13.0) is the minimal board: argonaut's own services, not configured ones.
+# Pass 9 is that board with no daimon: the emergency shell beside a console session.
+#
 # ⚠ One x86 fixture has no counterpart here, deliberately: the busybox `kyb-seccomp`,
 # a glibc shell run under `seccomp: basic`. The `kyb-seccomp-on`/`-off` pair below
 # already asserts that the filter loads (`SC[2]-MODE=2`), and it does so on the static,
@@ -401,10 +404,9 @@ cat > "$ROOT/etc/kybernet/config.json" << 'CFGEOF'
       "type": "oneshot", "restart": "never", "security": { "uid": 900, "gid": 900 } },
     { "name": "kyb-id-relay", "binary": "/usr/bin/kyb-svc-fixture",
       "args": ["relay", "/dev/shm/kyb-st-kyb-grant.txt", "/dev/shm/kyb-st-kyb-nogrant.txt",
-               "/dev/shm/kyb-st-kyb-deleg.txt", "/dev/shm/kyb-st-kyb-nodeleg.txt",
-               "/dev/shm/kyb-st-kyb-grant-user.txt"],
+               "/dev/shm/kyb-st-kyb-deleg.txt", "/dev/shm/kyb-st-kyb-nodeleg.txt"],
       "type": "oneshot", "restart": "never",
-      "depends_on": ["kyb-grant", "kyb-nogrant", "kyb-deleg", "kyb-nodeleg", "kyb-grant-user"] }
+      "depends_on": ["kyb-grant", "kyb-nogrant", "kyb-deleg", "kyb-nodeleg"] }
   ]
 }
 CFGEOF
@@ -518,6 +520,74 @@ cat > "$SROOT/etc/kybernet/config.json" << 'SLOWEOF'
 }
 SLOWEOF
 _mk_cpio "$SROOT" "$SCPIO"
+
+# --- pass 8's image: the minimal board, argonaut's own services (1.13.0) --------
+# ⚠ NO `services` KEY: the services are argonaut's BOOT_MINIMAL set, at the paths it
+# runs them from. agnos-init is the real one, already staged; svc-fixture stands in for
+# daimon and for the console agnoshi (its header, THE MINIMAL BOARD).
+MROOT="${CACHE}/root-a64-minimal"
+MCPIO="${CACHE}/initramfs-a64-minimal.cpio.gz"
+rm -rf "$MROOT"
+cp -a "$ROOT" "$MROOT"
+for _role in agent_runtime agnoshi; do
+    cp "${FIX_DIR}/kyb-svc-fixture" "$MROOT/usr/lib/agnos/${_role}"
+    chmod 755 "$MROOT/usr/lib/agnos/${_role}"
+done
+cat > "$MROOT/etc/kybernet/config.json" << 'MINEOF'
+{
+  "boot_mode": "minimal"
+}
+MINEOF
+_mk_cpio "$MROOT" "$MCPIO"
+
+# --- pass 9's images: that board with no daimon, so an emergency shell (1.13.0) ----
+# The x86 session gate's two images: one asks for a password, one does not. kyb-watch
+# holds daimon's required stage back until agnoshi and three processes left behind are
+# blocked in a read of the console (qemu/build-initramfs.sh says why, and what the other
+# services are for). /usr/bin/agnoshi is the emergency shell. $1 = image name, $2 = the
+# config's emergency keys.
+_stage_session() {
+    local r="${CACHE}/root-a64-$1"
+    rm -rf "$r"
+    cp -a "$MROOT" "$r"
+    rm -f "$r/usr/lib/agnos/agent_runtime"
+    cp "${FIX_DIR}/kyb-svc-fixture" "$r/usr/bin/agnoshi"
+    chmod 755 "$r/usr/bin/agnoshi"
+    : > "$r/etc/kyb-console-readers"
+    cat > "$r/etc/kybernet/config.json" << SESSEOF
+{
+  "boot_mode": "minimal",
+$2
+  "services": [
+    { "name": "kyb-once", "binary": "/usr/bin/kyb-svc-fixture", "args": ["conread"],
+      "type": "oneshot", "restart": "never", "depends_on": ["agnos-init"],
+      "security": { "uid": 1000, "gid": 1000 } },
+    { "name": "kyb-short", "binary": "/usr/bin/kyb-svc-fixture", "args": ["conread"],
+      "type": "simple", "restart": "never", "depends_on": ["agnos-init"],
+      "security": { "uid": 1000, "gid": 1000 } },
+    { "name": "kyb-con-c", "binary": "/usr/bin/kyb-svc-fixture", "args": ["until", "kyb-con-b"],
+      "type": "simple", "restart": "never", "depends_on": ["agnoshi"],
+      "security": { "gid": 1000 } },
+    { "name": "kyb-con-b", "binary": "/usr/bin/kyb-svc-fixture", "args": ["sleep", "600"],
+      "type": "simple", "restart": "never", "depends_on": ["kyb-con-c"],
+      "security": { "uid": 1001, "gid": 1001, "groups": [1000] } },
+    { "name": "kyb-con-a", "binary": "/usr/bin/kyb-svc-fixture", "args": ["sleep", "600"],
+      "type": "simple", "restart": "never", "depends_on": ["kyb-con-b"],
+      "security": { "uid": 1000, "gid": 1000 } },
+    { "name": "kyb-rootlive", "binary": "/usr/bin/kyb-svc-fixture", "args": ["sleep", "600"],
+      "type": "simple", "restart": "never" },
+    { "name": "kyb-watch", "binary": "/usr/bin/kyb-svc-fixture",
+      "args": ["conwait", "4", "agnoshi", "kyb-once", "kyb-short"],
+      "type": "oneshot", "restart": "never",
+      "depends_on": ["kyb-con-a", "kyb-once", "kyb-short", "kyb-rootlive"] }
+  ]
+}
+SESSEOF
+    _mk_cpio "$r" "${CACHE}/initramfs-a64-$1.cpio.gz"
+}
+_stage_session session "  \"emergency_require_auth\": true,
+  \"emergency_password_hash\": \"$(printf 'hunter2' | sha256sum | awk '{print $1}')\","
+_stage_session session-open '  "emergency_require_auth": false,'
 
 # --- passes 3 and 4: the edge board (1.7.3) -----------------------------------
 # One dm-verity image, formatted by the host's REAL veritysetup, and a copy with
@@ -654,6 +724,9 @@ EDGECFG
             printf '%s\n' "$5" > "$r/etc/kybernet/emergency.cred"
             chmod "$4" "$r/etc/kybernet/emergency.cred"
         fi
+        # Phase 3c's failure path (1.13.0): the pre-init takes CAP_NET_ADMIN from this
+        # board's PID 1, which nothing else in an edge boot uses.
+        if [ "$1" = "edge-good" ]; then : > "$r/kyb-board/no-net-admin"; fi
         _mk_cpio "$r" "${EDGE_WORK}/$1.cpio.gz"
     }
     # Each mirrors the x86 image of the same role (qemu/build-initramfs.sh). The auth
@@ -681,14 +754,13 @@ fi
 #
 # ⚠ `dtb-randomness=off` MAKES THIS AN ENTROPY-STARVED BOARD, ON PURPOSE. 1.7.2.
 # By default `-M virt` hands the guest a random seed in the device tree, so the
-# kernel logs `random: crng init done` at 0.000000 and nothing in the boot ever waits
-# for entropy. A board without a hardware RNG has no such seed, and PID 1 does block
-# on it: the stdlib's hashmap seed (lib/hashseed.cyr) is `getrandom(…, 0)`, drawn on
-# the first map operation, which is in argonaut_init_new at phase 6, before the
-# reactor exists. Turning the seed off makes every run exercise that wait, and pass
-# 1 asserts that it really happened (the CRNG seeded AFTER kybernet started) and
-# that the span budget still holds. Needs QEMU >= 7.2; older ones are named as an
-# environment failure below rather than as missing kybernet markers.
+# kernel logs `random: crng init done` at 0.000000 and nothing in the boot can ever wait
+# for entropy. A board without a hardware RNG has no such seed, and there a
+# `getrandom(…, 0)` in PID 1 stops the boot for the better part of a second. Until
+# 1.13.0 there was one: the stdlib's hashmap seed at phase 6, then, once that was
+# fixed, libro's audit id at the first service start. Turning the seed off makes any
+# such wait show, and pass 1 asserts that there is none. Needs QEMU >= 7.2; older ones
+# are named as an environment failure below rather than as missing kybernet markers.
 _check_qemu_env() {
     # ⚠ NAME AN ENVIRONMENT FAILURE AS ONE. When QEMU cannot start, every
     # marker is absent and the gate reports a wall of missing-marker failures
@@ -884,17 +956,22 @@ else
 fi
 _assert_no_panic "$OUT1" "boot"
 
-# ⚠ WAS THIS BOOT REALLY STARVED? An entropy assertion that cannot tell a seeded
-# boot from a starved one tests nothing: if a QEMU upgrade started passing a seed
-# again, the budget below would pass without the wait ever happening. So require the
-# kernel's `crng init done` to come AFTER kybernet's first line.
+# ⚠ PID 1 MUST NOT WAIT FOR ENTROPY, AND THE BOARD MUST BE ONE WHERE IT WOULD (1.13.0).
+# Left alone, the kernel does not seed its CRNG within this boot. A blocked
+# `getrandom(…, 0)` makes it gather entropy at once, and it logs `crng init done` when
+# it has. So no such line means nothing waited. A line before phase 1 means the board
+# was handed a seed, by a QEMU that ignores the option, and proves nothing. Rule 51.
 _crng="$(grep -aE '^\[ *[0-9]+\.[0-9]+\] random: crng init done' "$OUT1" | head -1 | grep -oE '[0-9]+\.[0-9]+' | head -1 || true)"
 _ph1="$(grep -aE '^\[ *[0-9]+\.[0-9]+\] phase 1:' "$OUT1" | head -1 | grep -oE '[0-9]+\.[0-9]+' | head -1 || true)"
-if [ -n "$_crng" ] && [ -n "$_ph1" ] && awk -v c="$_crng" -v p="$_ph1" 'BEGIN{exit !(c > p)}'; then
-    echo "  OK: PID 1 ran with an unseeded CRNG (seeded at ${_crng}s, after phase 1 at ${_ph1}s)"
+if [ -n "$_ph1" ] && [ -z "$_crng" ]; then
+    echo "  OK: the CRNG was never seeded in this boot, so nothing in it waited for entropy"
+elif [ -n "$_ph1" ] && awk -v c="$_crng" -v p="$_ph1" 'BEGIN{exit !(c > p)}'; then
+    echo "  FAIL: something waited for entropy: the CRNG was seeded at ${_crng}s, after phase 1 at ${_ph1}s"
+    grep -aF 'crng init done' -B3 -A1 "$OUT1" | sed 's/^/        /' || true
+    fail=1
 else
     echo "  FAIL: the boot was not entropy-starved (crng init at '${_crng:-?}', phase 1 at '${_ph1:-?}')"
-    echo "        so nothing below measured the getrandom wait it claims to"
+    echo "        so it cannot show whether PID 1 waits"
     fail=1
 fi
 
@@ -1041,6 +1118,7 @@ _prop "kyb-deleg now runs below its own cgroup" \
     'ST\[kyb-deleg\]-CGD-NOW=/kybernet.slice/kyb-deleg/kyb-sub' "$OUT1"
 _prop "kyb-nodeleg (undelegated) cannot make one" 'ST\[kyb-nodeleg\]-CGD-MKDIR=ERRNO=13([^0-9]|$)' "$OUT1"
 _prop "kyb-nodeleg cannot move itself" 'ST\[kyb-nodeleg\]-CGD-MOVE=ERRNO=13([^0-9]|$)' "$OUT1"
+_prop "the relay of those reports read every one of them" 'completed \(oneshot\): kyb-id-relay' "$OUT1" 'kyb-id-relay'
 _prop "a oneshot whose binary is missing fails to start" 'FAILED to start: kyb-prereq-fail' "$OUT1"
 _prop "its dependent is SKIPPED, with the blocker named" \
     'SKIPPED \(prerequisite failed\): kyb-prereq-dep' "$OUT1" 'prereq'
@@ -1330,6 +1408,13 @@ else
     _prop_absent "[intact] a verified board is not refused" 'refusing to continue boot' "$OUT3_GOOD"
     _prop "[intact] the verified board booted on and powered down under its own control" \
         'reboot: Power down' "$OUT3_GOOD"
+    # 1.13.0: this board's PID 1 may not raise the loopback interface. The boot above
+    # went on, and both logs carry the errno, 1 (EPERM). The second is a kernel record,
+    # so its line starts with the kernel's stamp.
+    _prop "[intact] a loopback interface that cannot be raised is a warning with its errno" \
+        'kybernet: WARNING: loopback interface not up, 127\.0\.0\.1 is unreachable - errno 1([^0-9]|$)' "$OUT3_GOOD" 'loopback'
+    _prop "[intact] and dmesg has the errno too" \
+        '^\[ *[0-9.]+\] kybernet: loopback interface not up, 127\.0\.0\.1 is unreachable - errno 1([^0-9]|$)' "$OUT3_GOOD" 'loopback'
     # 1.7.4: a failed boot stage on an edge board must not open an unauthenticated
     # shell. No credential is configured, and the edge sequence's required daimon
     # stage fails here, so phase 7 takes the emergency path on every intact boot.
@@ -2050,6 +2135,130 @@ TPMCFG
     rm -rf "$TW"
 fi
 
+# =============================================================================
+# pass 8: the minimal board, argonaut's own services and a console shell (1.13.0)
+#
+# The x86 harness's minimal-board pass, whose header says what each line proves: no
+# service is configured, so daimon, agnos-init and agnoshi are argonaut's built-ins,
+# and agnoshi, uid 1000 with /dev/null on its stdio, must open the console agnos-init
+# granted it. The line is typed once the prompt is in the log.
+# =============================================================================
+echo
+echo "=== pass 8: aarch64 minimal board (built-in services, console shell) ==="
+# Boot $1 with the log $2 and type on its console. The rest comes in threes: a string,
+# seconds, a line. The line is typed that long after the string is in the log.
+_console_boot() {
+    local img="$1" log="$2" qpid
+    shift 2
+    rm -f "$log" "$log.fifo"
+    mkfifo "$log.fifo"
+    timeout "$TIMEOUT_S" qemu-system-aarch64 \
+        -M virt,dtb-randomness=off -cpu cortex-a57 -m 512M -smp 1 \
+        -nic none \
+        -kernel "$KERNEL" -initrd "$img" \
+        -append "console=ttyAMA0 kybernet.harness=loop panic=1" \
+        -nographic -no-reboot -monitor none -serial stdio < "$log.fifo" > "$log" 2>&1 &
+    qpid=$!
+    exec 7> "$log.fifo"
+    while [ $# -ge 3 ] && kill -0 "$qpid" 2> /dev/null; do
+        if grep -aqF "$1" "$log"; then
+            sleep "$2"
+            printf '%s\n' "$3" >&7
+            shift 3
+        else
+            sleep 1
+        fi
+    done
+    wait "$qpid" 2> /dev/null || true
+    exec 7>&-
+    rm -f "$log.fifo"
+    _check_qemu_env "$log"
+}
+OUT8="${CACHE}/a64-minimal.log"
+_console_boot "$MCPIO" "$OUT8" 'kyb-session> ' 0 'typed-at-the-console'
+_assert_no_panic "$OUT8" "minimal board"
+_prop "the loopback interface is up" 'kybernet: loopback interface up' "$OUT8" 'loopback'
+_prop "agnos-init, from argonaut's own set, completed" 'completed \(oneshot\): agnos-init' "$OUT8" 'agnos-init'
+_prop "daimon passed its ready check on 127.0.0.1" 'started: daimon' "$OUT8" 'daimon'
+_prop "agnoshi was started" 'started: agnoshi' "$OUT8" 'agnoshi'
+_prop "its stdio is /dev/null, as every service's is" 'ST\[agnoshi\]-FD0=/dev/null' "$OUT8" 'agnoshi'
+_prop "it runs as uid 1000" 'ST\[agnoshi\]-Uid=1000 1000 1000 1000' "$OUT8" 'agnoshi'
+_prop "it runs as gid 1000" 'ST\[agnoshi\]-Gid=1000 1000 1000 1000' "$OUT8" 'agnoshi'
+_prop "it opened the console and prompted" 'kyb-session> ' "$OUT8" 'agnoshi'
+_prop "it read the line typed there" 'ST\[agnoshi\]-TYPED=typed-at-the-console' "$OUT8" 'agnoshi'
+_prop_absent "no built-in service failed to start" 'FAILED to start' "$OUT8"
+_prop_absent "no required stage failed" 'ENTERING EMERGENCY MODE' "$OUT8"
+_prop "the board powered down under its own control" 'reboot: Power down' "$OUT8"
+
+# =============================================================================
+# pass 9: an emergency shell beside a console session (1.13.0)
+#
+# The x86 session gate, whose header says what it proves: daimon's required stage fails
+# after the service waves, when agnoshi is reading the console the emergency shell is
+# about to use. It must be stopped first, with whatever is left in its cgroup and in a
+# finished service's, and started again when the boot goes on, before the services that
+# need it. Two boards, with a password and without.
+# =============================================================================
+echo
+echo "=== pass 9: aarch64 emergency shell beside a console session ==="
+OUT9="${CACHE}/a64-session.log"
+OUT9O="${CACHE}/a64-session-open.log"
+_console_boot "${CACHE}/initramfs-a64-session.cpio.gz" "$OUT9" \
+    'Password: ' 2 'hunter2' 'kyb-recovery> ' 0 'typed-in-recovery'
+_console_boot "${CACHE}/initramfs-a64-session-open.cpio.gz" "$OUT9O" \
+    'kyb-recovery> ' 0 'typed-in-recovery'
+for _s in "password:$OUT9" "no password:$OUT9O"; do
+    _l="[${_s%%:*}]"
+    _o="${_s#*:}"
+    _assert_no_panic "$_o" "session, ${_s%%:*}"
+    _prop "$_l daimon, which the image does not carry, failed" 'FAILED to start: daimon' "$_o" 'daimon'
+    _prop "$_l agnoshi was started" 'started: agnoshi' "$_o" 'agnoshi'
+    _prop "$_l the oneshot that leaves a reader behind has finished" \
+        'completed \(oneshot\): kyb-once' "$_o" 'kyb-once'
+    _prop "$_l so was the service that exits at once" 'started: kyb-short' "$_o" 'kyb-short'
+    _prop "$_l and the last of the services that need agnoshi" 'started: kyb-con-a' "$_o" 'kyb-con'
+    sed '/console session stopped/,$d' "$_o" > "$_o.before"
+    _prop "$_l four processes were blocked in a read of the console before the stop" \
+        'ST\[kyb-watch\]-CONSOLE-READERS=4([^0-9]|$)' "$_o.before" 'kyb-watch'
+    _prop "$_l the session had prompted before the stop" 'kyb-session> ' "$_o.before" 'agnoshi'
+    rm -f "$_o.before"
+    _prop "$_l the session was stopped" 'console session stopped: agnoshi' "$_o" 'agnoshi|emergency'
+    _prop_absent "$_l it did not read what was typed after that" 'ST\[agnoshi\]-TYPED=' "$_o"
+    _prop_absent "$_l nor did a process it or a finished service had left behind" 'CHILD-TYPED=' "$_o"
+    _prop "$_l the recovery shell read its line" \
+        'ST\[emergency-shell\]-TYPED=typed-in-recovery' "$_o" 'emergency|TYPED'
+    _prop "$_l and ran to its end" 'ST\[emergency-shell\]-DONE=1' "$_o" 'emergency'
+    _prop "$_l the session was started again" 'console session started again: agnoshi' "$_o" 'agnoshi'
+    _want='stopped: kyb-con-a, stopped: kyb-con-b, stopped: kyb-con-c, stopped: agnoshi, '
+    _want+='started again: agnoshi, started again: kyb-con-c, started again: kyb-con-b, started again: kyb-con-a, '
+    _got=$(grep -aoE 'console session (stopped|started again): [a-z-]+' "$_o" \
+        | sed 's/^console session //' | tr '\n' ',' | sed 's/,/, /g' || true)
+    if [ "$_got" = "$_want" ]; then
+        echo "  OK: $_l the running ones stop dependents first and start again dependencies first"
+    else
+        echo "  FAIL: $_l the wrong services were stopped and started again, or in the wrong order"
+        echo "        want: $_want"
+        echo "        got:  $_got"
+        fail=1
+    fi
+    _got=$(sed -n '/emergency shell exited/,$p' "$_o" | grep -aoE 'service exited: [a-z-]+' | tr '\n' ',' || true)
+    if [ "$_got" = "service exited: kyb-short," ]; then
+        echo "  OK: $_l the reactor reaps the one that had exited, and no other"
+    else
+        echo "  FAIL: $_l after the recovery shell the reactor reaped: ${_got:-nothing}"
+        fail=1
+    fi
+    if sed -n '/emergency shell exited/,$p' "$_o" | grep -aF 'kyb-session> ' > /dev/null; then
+        echo "  OK: $_l it prompts again after the recovery shell"
+    else
+        echo "  FAIL: $_l no session prompt after the recovery shell"
+        fail=1
+    fi
+    _prop "$_l the board powered down under its own control" 'reboot: Power down' "$_o"
+done
+_prop "[password] the password reached the prompt" 'emergency shell: authenticated' "$OUT9" 'emergency|Password'
+_prop_absent "[password] it did not echo, and nobody else printed it" 'hunter2' "$OUT9"
+
 echo
 if [ "$fail" -eq 0 ]; then
     echo "=== AARCH64 BOOT GATE: OK (kybernet-aarch64 runs as PID 1) ==="
@@ -2058,5 +2267,6 @@ fi
 echo "=== AARCH64 BOOT GATE: FAIL ==="
 echo "  logs: $OUT1"
 echo "        $OUT2"
-echo "        ${CACHE}/a64-edge-*.log, ${CACHE}/a64-auth-*.log, $OUT5"
+echo "        ${CACHE}/a64-edge-*.log, ${CACHE}/a64-auth-*.log, $OUT5, $OUT8,"
+echo "        $OUT9, $OUT9O"
 exit 1

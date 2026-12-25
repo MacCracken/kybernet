@@ -6,6 +6,16 @@
 
 ## Version
 
+**1.13.0**: a minimal board gives you a shell. argonaut 1.21.0 runs agnos-init on a BOOT_MINIMAL board
+before agnoshi, agnos-init grants `/dev/console` to group 1000, and kybernet raises `lo` at phase 3c,
+without which daimon's ready check on 127.0.0.1 failed and the board opened the emergency shell. Both
+boot gates boot that board now and type into its shell. Because the grant puts a second reader on the
+terminal, kybernet stops a console session before the emergency shell, prompt or not, and starts it again
+after (standing rule 53). cyrius 6.7.18 → 6.7.24 with libro 2.15.0, sigil 3.14.8 and agnostik 2.0.1:
+PID 1 no longer waits for entropy, boots on a CPU without an invariant TSC, and the x86_64 binary is
+561,632 B, from 1,143,360. bayan 1.11.7 refuses more in a config.json. Suite 1123 / 1118. Harness 257,
+aarch64 boot gate 316.
+
 **1.12.0**: non-root default services. argonaut 1.20.0 gives a service definition a uid, gid,
 supplementary groups and cgroup delegation, and its four AGNOS defaults use them: daimon 900:900
 delegated, llm-gateway 901:901, aethersafha 900:900 with video and input, agnoshi 1000:1000.
@@ -215,14 +225,35 @@ was fixed in place under 1.7.0.
 
 ## Toolchain
 
-**cyrius 6.7.18**, via `~/.cyrius/bin/cyrius` (`cyriusly use 6.7.18`). The user asked for it,
-and it is the latest tag and the installed default. The pack-wide lockstep is retired, so a dep's
-own pin governs only that dep's CI. **Do not move any pin without being told to.**
+**cyrius 6.7.24**, via `~/.cyrius/bin/cyrius` (`cyriusly use 6.7.24`). The user asked for it. It is
+the last release of the 6.7 minor; 6.8 is the next move, and sigil 3.16.2 or later goes with it
+(roadmap). The pack-wide lockstep is retired, so a dep's own pin governs only that dep's CI. **Do not
+move any pin without being told to.**
 
-**Provenance was checked, not assumed.** The install carries `tree-matches-tag: yes`, and
-all 113 files in `~/.cyrius/versions/6.7.18/lib/` match `lib/` at the cyrius `6.7.18` tag
-byte for byte. A stdlib file whose hash differs from the lock aborts `cyrius build`
-(since 6.6.4), so a locally patched install breaks the build itself.
+**Provenance was checked, not assumed.** The install carries `tree-matches-tag: yes`, and all 124
+files in `~/.cyrius/versions/6.7.24/lib/` match `lib/` at the cyrius `6.7.24` tag byte for byte. A
+stdlib file whose hash differs from the lock aborts `cyrius build` (since 6.6.4), so a locally
+patched install breaks the build itself.
+
+What 6.7.19–6.7.24 changed that kybernet can see:
+
+- **⚠ bayan 1.11.7 refuses a raw control byte in a JSON string, text that is not UTF-8, and a number
+  past the f64 range.** Such a config.json takes rule 30's unusable path. An integer past 64 bits is
+  now a value of the wrong type, where it refused the document. `test_config_json_strictness` pins
+  both. The parser was fuzzed again with 1,020,200 damaged documents on x86_64 and 121,520 on
+  aarch64, and none reached a trap.
+- **Globals only dead code names are dropped** (6.7.21). With sigil 3.14.0, which stopped requiring
+  bayan, that takes the Unicode tables out: no `lib/unicode/` file is in the lock.
+- **The stdlib's `clock_gettime` wrapper lands on 113 on aarch64**, so the fixtures dropped their own
+  number (rule 1).
+- **Nothing else needed a source change.** kybernet's source calls no `alloc_push`, `fl_alloc`,
+  thread, mutex, channel, `argv()`, `str_join`, `str_replace_all` or regex function and has no float,
+  which are the shapes the other silent changes need. Rule 1's 273, rule 2 and the enum probe were
+  re-run on 6.7.24 and hold.
+- Builds warn about 16 duplicate functions, all sigil's with the same bodies (24 at 6.7.18), the
+  `ResourceLimits` twin and the `patra` fold notice, and note that sigil 3.14.9 and 3.14.10, which
+  libro and argonaut pin, are not used.
+- kybernet has 4,367 unreachable fns on x86_64 and agnos-init 5,549.
 
 What 6.7.10–6.7.18 changed that kybernet can see:
 
@@ -232,7 +263,7 @@ What 6.7.10–6.7.18 changed that kybernet can see:
   `exit 134`, a panic in PID 1, and the call is compiler-emitted, so grepping the source misses
   it. 77,661 damaged documents on both arches reached no trap. Re-run that if the parser changes.
 - **⚠ Seven `lib/unicode/` table files cost 308 KB in the data segment**, through sigil-mldsa's
-  `# Requires`. DCE removes functions, not global initializers (roadmap).
+  `# Requires`. DCE removed functions, not global initializers, until 6.7.21.
 - **x86 DCE's 4,096-run compaction cap is gone** (6.7.14). kybernet has 4,126 unreachable fns,
   agnos-init 5,124, and both compact.
 - **Nothing else needed a source change.** Every other silent change needs a shape kybernet does
@@ -305,52 +336,49 @@ gitignored: **the contract is the lock file, not the bytes on disk.**
 
 | Dep | Tag | Commit | Shape |
 |---|---|---|---|
-| sigil | 3.13.15 | `3c47656` | THIN surface: mldsa + sha_ni + sha256 + hex + tpm + argon2. **Never the monolith.** libro's, argonaut's and the fold's pin |
-| agnostik | 2.0.0 | `e6d33aa` | `dist/agnostik.cyr` full bundle |
-| libro | 2.11.3 | `f4a31a4` | `dist/libro.cyr` full bundle |
-| argonaut | 1.20.0 | `1a93265` | **12 selective modules**, no dist bundle |
-| patra | 1.16.6 | `efa2e34` | stdlib fold, and libro's pin (byte-identical); kybernet calls no `patra_*` |
+| sigil | 3.14.8 | `54725b5` | THIN surface: mldsa + sha_ni + sha256 + hex + tpm + argon2. **Never the monolith.** Held: 3.14.9 and 3.14.10 declare one constant in both the mldsa and the tpm bundle, which cyrius refuses |
+| agnostik | 2.0.1 | `5dc035d` | `dist/agnostik.cyr` full bundle |
+| libro | 2.15.0 | `6620ea4` | `dist/libro.cyr` full bundle |
+| argonaut | 1.21.0 | `99397a3` | **12 selective modules**, no dist bundle |
+| patra | 1.17.3 | `8b02436` | stdlib fold, and libro's pin; kybernet calls no `patra_*` |
 
-`cyrius deps --verify`: **84 verified, 0 failed**, 5 commit pins, each compared with the
-remote through the GitHub API. The folded sakshi is 2.5.10 and bayan 1.11.1. Every dep is at its
-latest tag, and the deps' pins of each other agree.
+`cyrius deps --verify`: **80 verified, 0 failed**, 5 commit pins, each compared with the
+remote through the GitHub API. The folded sakshi is 2.7.1 and bayan 1.11.7. libro pins sigil 3.14.9
+and argonaut 3.14.10; kybernet's root pin wins, and the resolve prints a note for each.
 
 ⚠ **Every dep change was checked against the DCE list** (`CYRIUS_DCE_VERBOSE=1`), not
 against a reading of the call graph. agnostik's `_stik_fill_random` (renamed at 1.7.0)
 exits 70 when `getrandom` fails, and it is **dead** in PID 1. At 1.8.1 the DCE list was
 diffed against 1.8.0's. ⚠ That list cannot see a compiler-emitted call, which is how
 `_slice_bounds_trap` looked unreachable from a parser that calls it, and "not in the dead list"
-also matches a fn `#ifdef`'d out on this target. Newly live exits: `_stik_alloc_fail` (71, arena
-exhaustion from config load), `_crypto_lane_refuse` (70, no kybernet path reaches it, PID 1 is one
-thread) and the JSON slice trap (134, fuzzed, CHANGELOG [1.8.1]). `mldsa65_sign`/`_verify` and `ed25519_verify` are dead. libro's `uuid_v4` calls
-`getrandom(…, 0)` and is **live**, since every audit record calls it. That is better than
-2.10.0's `/dev/urandom` open, which exited 74 without the device node, a panic in init.
-It waits for the CRNG, and since cyrius 6.6.7 it is the FIRST thing in PID 1 that does: the
-stdlib hash seed no longer blocks. The aarch64 gate boots with no entropy seed and shows the
-wait at the first service start (standing rule 51). 1.11.0 made three functions live, all on the LUKS
-edge path: sigil's `sha256` and `sha256_hex` and argonaut's `validate_mapper_name`. None can exit.
-`sha256` takes a `cbank()` lane, so on a LUKS board the measurement at phase 6c is PID 1's first
-crypto call, ahead of any Argon2.
+also matches a fn `#ifdef`'d out on this target.
+
+Live exits in PID 1: `_stik_alloc_fail` (71, arena exhaustion from config load), the JSON slice trap
+(134, fuzzed, above), and since 1.13.0 argonaut's `_kept_oom` (1, its own tables cannot be
+allocated) and a `sys_exit(0)` in patra's write path behind a test hook nothing here sets. sigil's
+`_crypto_lane_refuse` (70) and libro's `uuid_v4` exit (74) are gone. `mldsa65_sign`/`_verify` and
+`ed25519_verify` are dead. libro's `uuid_v4` is **live**, since every audit record calls it, and since
+libro 2.11.4 it does not wait for the CRNG: the aarch64 gate boots with no entropy seed and requires
+that the kernel never seeds its pool (standing rule 51). 1.11.0 made three functions live, all on the
+LUKS edge path: sigil's `sha256` and `sha256_hex` and argonaut's `validate_mapper_name`. None can
+exit. On a LUKS board the measurement at phase 6c is PID 1's first crypto call, ahead of any Argon2.
 
 `refusing to overwrite stdlib leaf 'patra'` is structural and expected. 1.6.20 explained
-it as a stale libro pin, which was wrong: at 6.7.18 the pin and the fold are both 1.16.6
-and byte-identical, and the warning still fires.
+it as a stale libro pin, which was wrong: the pin and the fold are both 1.17.3, as they were
+both 1.16.6 at 6.7.18, and the warning still fires.
 
 ## Binary
 
 | Arch | Bytes | `e_machine` |
 |---|---|---|
-| x86_64 (`CYRIUS_DCE=1`) | 1,143,360 | `0x3e` |
-| aarch64 (`CYRIUS_DCE=1`) | 2,736,272 | `0xb7` |
-| agnos-init x86_64 (`CYRIUS_DCE=1`) | 570,288 | `0x3e` |
-| agnos-init aarch64 (`CYRIUS_DCE=1`) | 2,593,408 | `0xb7` |
+| x86_64 (`CYRIUS_DCE=1`) | 561,632 | `0x3e` |
+| aarch64 (`CYRIUS_DCE=1`) | 1,737,168 | `0xb7` |
+| agnos-init x86_64 (`CYRIUS_DCE=1`) | 71,672 | `0x3e` |
+| agnos-init aarch64 (`CYRIUS_DCE=1`) | 1,640,432 | `0xb7` |
 
-⚠ 1.8.1 is mostly the toolchain. 1.8.0's source and deps under 6.7.18 give 1,095,824 B on x86_64
-(+308,488), of which 283,912 B is the data segment's Unicode tables; the deps and this release's
-source add +18,272. agnos-init compacts again, and its 565,032 B is mostly those same tables: its
-data segment is 495 KB against 69 KB of code. The sibling-free reproduction cloned every tag from
-an empty dep cache and produced byte-identical binaries on both arches, agnos-init included, and a
-byte-identical lock.
+1.12.0 was 1,143,360 / 2,736,272 / 570,288 / 2,593,408 B. On x86_64 kybernet's data segment is 32,824 B
+in the file, from 508,128, most of which was Unicode tables nothing read, and its code 528,136 B, from
+633,600. The sibling-free reproduction gives the same four binaries and the same lock.
 
 ⚠ Binary layout is a benchmark input. `strlen(52 chars)` moved +42% at the 1.8.0 bump and −37% at
 1.8.1 by its literal's alignment; since 1.9.0 it reads an aligned copy and is gated. `is_mounted` is
@@ -363,21 +391,21 @@ the build; that is standing rule 32.
 
 | Gate | Count | Enforcement |
 |---|---|---|
-| `cyrius test src/test.cyr` | **1096** assertions | floor read from CLAUDE.md; a shrinking suite fails |
-| `bash scripts/aarch64-exec-gate.sh` | **1091** assertions + 5 syscall probes | executes aarch64 under `qemu-user`; its own declared floor |
-| `bash qemu/boot-test-aarch64.sh` | **258** properties, 7 passes, 39 services, the TPM board's five boots | boots `kybernet-aarch64` as PID 1 (TCG), entropy-starved; needs host `veritysetup`, and swtpm for pass 7 |
-| `bash qemu/boot-test.sh` | **200** properties, 7 passes, the TPM board's five boots among them | `HARNESS_STRICT=1` in CI makes a skip a failure, a missing swtpm included |
+| `cyrius test src/test.cyr` | **1123** assertions | floor read from CLAUDE.md; a shrinking suite fails |
+| `bash scripts/aarch64-exec-gate.sh` | **1118** assertions + 5 syscall probes | executes aarch64 under `qemu-user`; its own declared floor |
+| `bash qemu/boot-test-aarch64.sh` | **316** properties, 9 passes, 39 services, the TPM board's five boots | boots `kybernet-aarch64` as PID 1 (TCG), entropy-starved; needs host `veritysetup`, and swtpm for pass 7 |
+| `bash qemu/boot-test.sh` | **257** properties, 9 passes, the TPM board's five boots among them | `HARNESS_STRICT=1` in CI makes a skip a failure, a missing swtpm included |
 | `bash scripts/verify-lock.sh` | 2 halves, 5 commit pins | the committed lock (HEAD's, not the working tree's) vs a fresh resolve |
-| `bash scripts/bench-history.sh` | **56** benchmarks (1 reported-not-gated) | ≥15% flag against history, decided by a same-machine A/B against the previous tag; `LAYOUT_SENSITIVE` names the two exempt ones |
+| `bash scripts/bench-history.sh` | **56** benchmarks (1 reported-not-gated) | ≥15% flag against history, decided by a same-machine A/B against the previous tag; `LAYOUT_SENSITIVE` names the one exempt benchmark, `is_mounted` |
 | `cyrius lint` | 0 warnings, **0 untracked deferrals** | HARD GATE, both halves |
 | `cyrius fmt --check` | clean | non-mutating; never `diff <(cyrius fmt …)` |
 
-⚠ **1096 and 1091 are both correct, and neither floor gates the other.** Six assertions are
+⚠ **1123 and 1118 are both correct, and neither floor gates the other.** Six assertions are
 x86-only (`BS_OPEN`/`BS_STAT`/`BS_LSTAT`/`BS_PIPE`/`BS_POLL`/`BS_NANOSLEEP`) and one is
 aarch64-only (`BS_PPOLL`). Both floors are declared in CLAUDE.md and must be bumped
 together. **Do not pad the short arch to equalise them.**
 
-21 modules in `src/lib/`. 40 services in the x86 harness and 39 in the aarch64 gate, one of each left out by `required_for_modes`. 8 `.cyr` files under `qemu/`.
+22 modules in `src/lib/`. 40 services in the x86 harness and 39 in the aarch64 gate, one of each left out by `required_for_modes`. 8 `.cyr` files under `qemu/`.
 
 ## Verification posture
 
@@ -408,17 +436,14 @@ stricter bar on the next sweep.**
 
 ## In flight
 
-1.12.0 is cut in the working tree, not yet committed or tagged, and so are argonaut 1.20.0 and the
-agnosticos account change it needs. kybernet pins argonaut by tag, so argonaut 1.20.0 is tagged first
-and the lock re-resolved against it before kybernet is tagged. 1.11.1 is tagged and its CI run is
-green. Two issue files sit uncommitted in sibling repos: sigil's Unicode-tables issue and libro's
-`uuid_v4` issue.
+1.13.0 is cut in the working tree, not yet committed or tagged. Every dep it pins is tagged and on the
+remote. `scripts/verify-lock.sh` reads the committed lock, so it stays red until the commit.
 
 ## Next
 
-**No release is numbered after 1.12.0.** All 12 open items in [roadmap.md](roadmap.md) are Gated,
-each with its gate named: three of them were found by 1.12.0 (agnoshi's terminal, hotplugged
-devices, and accounts for postgres, redis and ifran).
+**No release is numbered after 1.13.0.** All 9 open items in [roadmap.md](roadmap.md) are Gated, each
+with its gate named. 1.13.0 closed three: the Unicode tables, the entropy wait and the minimal
+board's console shell.
 
 ## Release order (cross-repo)
 

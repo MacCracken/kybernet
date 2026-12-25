@@ -770,14 +770,13 @@ cat > "${INITRAMFS_DIR}/etc/kybernet/config.json" << 'CFGEOF'
     },
     {
       "name": "kyb-id-relay",
-      "description": "1.12.0: root relay for the five non-root identity probes",
+      "description": "1.12.0: root relay for the four probes that may not open the console",
       "binary": "/usr/bin/kyb-svc-fixture",
       "args": ["relay", "/dev/shm/kyb-st-kyb-grant.txt", "/dev/shm/kyb-st-kyb-nogrant.txt",
-               "/dev/shm/kyb-st-kyb-deleg.txt", "/dev/shm/kyb-st-kyb-nodeleg.txt",
-               "/dev/shm/kyb-st-kyb-grant-user.txt"],
+               "/dev/shm/kyb-st-kyb-deleg.txt", "/dev/shm/kyb-st-kyb-nodeleg.txt"],
       "type": "oneshot",
       "restart": "never",
-      "depends_on": ["kyb-grant", "kyb-nogrant", "kyb-deleg", "kyb-nodeleg", "kyb-grant-user"]
+      "depends_on": ["kyb-grant", "kyb-nogrant", "kyb-deleg", "kyb-nodeleg"]
     }
   ]
 }
@@ -1350,6 +1349,133 @@ cat > "${SLOW_STAGE}/etc/kybernet/config.json" << 'SLOWEOF'
 SLOWEOF
 ( cd "$SLOW_STAGE" && find . | cpio -o -H newc 2>/dev/null | gzip > "${SCRIPT_DIR}/initramfs-slow.cpio.gz" )
 echo "  staged start-timeout fixture (start_timeout_ms=2000)"
+
+# The minimal board (1.13.0). ⚠ NO `services` KEY: the services are argonaut's own
+# BOOT_MINIMAL set, at the paths argonaut runs them from. The main image boots
+# `recovery`, which has none. agnos-init is the real one, already staged, and svc-fixture
+# stands in for daimon and for the console agnoshi (its header, THE MINIMAL BOARD).
+MIN_STAGE="${SCRIPT_DIR}/initramfs-minimal"
+rm -rf "$MIN_STAGE"
+cp -a "${INITRAMFS_DIR}" "$MIN_STAGE" 2>/dev/null || {
+    mkdir -p "$MIN_STAGE"
+    ( cd "${INITRAMFS_DIR}" && tar cf - --exclude=./dev . ) | ( cd "$MIN_STAGE" && tar xf - )
+}
+for _role in agent_runtime agnoshi; do
+    cp "$SVC_BIN" "${MIN_STAGE}/usr/lib/agnos/${_role}"
+    chmod 755 "${MIN_STAGE}/usr/lib/agnos/${_role}"
+done
+cat > "${MIN_STAGE}/etc/kybernet/config.json" << 'MINEOF'
+{
+  "boot_mode": "minimal"
+}
+MINEOF
+( cd "$MIN_STAGE" && find . | cpio -o -H newc 2>/dev/null | gzip > "${SCRIPT_DIR}/initramfs-minimal.cpio.gz" )
+echo "  staged minimal-board fixture (argonaut's own BOOT_MINIMAL services)"
+
+# The same board with no daimon, whose stage is required, so the boot falls back to the
+# emergency shell while a console session is running (1.13.0). Two of them: one asks for
+# a password, one does not, and kybernet stops the session on a path of its own in each.
+#
+# ⚠ THE STAGE IS JUDGED ONLY WHEN THE CONSOLE HAS FOUR READERS. Left alone it fails
+# some 30 ms after agnoshi's fork, before agnoshi has opened the console, and the gate
+# would then see a process stopped and never a read taken away. So kyb-watch waits until
+# all four are blocked in a read: agnoshi, a child agnoshi left in a session of its own,
+# and the same from two services of group 1000 that have finished. kyb-once is a oneshot.
+# kyb-short is `simple`, and until the reactor sweeps, argonaut's record of it still says
+# that it runs: it must not be stopped, nor run a second time.
+#
+# agnoshi, kyb-con-c, kyb-con-b and kyb-con-a each need the one before, and all have to
+# come back. ⚠ THEIR NAMES RUN THE OTHER WAY ON PURPOSE, so an order by name fails like
+# an order by hash. Each is in the group in its own way: kyb-con-c as root with that gid,
+# kyb-con-b by a supplementary group, kyb-con-a as agnoshi is. kyb-con-c exits when
+# kyb-con-b does, which must not make it one that had finished. kyb-rootlive is root
+# outside the group and is nobody's session. All of them, and the emergency shell, are
+# svc-fixture (its header).
+_stage_session() {
+    local stage="${SCRIPT_DIR}/$1"
+    rm -rf "$stage"
+    cp -a "${MIN_STAGE}" "$stage" 2>/dev/null || {
+        mkdir -p "$stage"
+        ( cd "${MIN_STAGE}" && tar cf - --exclude=./dev . ) | ( cd "$stage" && tar xf - )
+    }
+    rm -f "${stage}/usr/lib/agnos/agent_runtime" "${stage}/usr/bin/agnoshi"
+    cp "$SVC_BIN" "${stage}/usr/bin/agnoshi"
+    chmod 755 "${stage}/usr/bin/agnoshi"
+    : > "${stage}/etc/kyb-console-readers"
+    cat > "${stage}/etc/kybernet/config.json" << SESSEOF
+{
+  "boot_mode": "minimal",
+$2
+  "services": [
+    {
+      "name": "kyb-once",
+      "binary": "/usr/bin/kyb-svc-fixture",
+      "args": ["conread"],
+      "type": "oneshot",
+      "restart": "never",
+      "depends_on": ["agnos-init"],
+      "security": { "uid": 1000, "gid": 1000 }
+    },
+    {
+      "name": "kyb-short",
+      "binary": "/usr/bin/kyb-svc-fixture",
+      "args": ["conread"],
+      "type": "simple",
+      "restart": "never",
+      "depends_on": ["agnos-init"],
+      "security": { "uid": 1000, "gid": 1000 }
+    },
+    {
+      "name": "kyb-con-c",
+      "binary": "/usr/bin/kyb-svc-fixture",
+      "args": ["until", "kyb-con-b"],
+      "type": "simple",
+      "restart": "never",
+      "depends_on": ["agnoshi"],
+      "security": { "gid": 1000 }
+    },
+    {
+      "name": "kyb-con-b",
+      "binary": "/usr/bin/kyb-svc-fixture",
+      "args": ["sleep", "600"],
+      "type": "simple",
+      "restart": "never",
+      "depends_on": ["kyb-con-c"],
+      "security": { "uid": 1001, "gid": 1001, "groups": [1000] }
+    },
+    {
+      "name": "kyb-con-a",
+      "binary": "/usr/bin/kyb-svc-fixture",
+      "args": ["sleep", "600"],
+      "type": "simple",
+      "restart": "never",
+      "depends_on": ["kyb-con-b"],
+      "security": { "uid": 1000, "gid": 1000 }
+    },
+    {
+      "name": "kyb-rootlive",
+      "binary": "/usr/bin/kyb-svc-fixture",
+      "args": ["sleep", "600"],
+      "type": "simple",
+      "restart": "never"
+    },
+    {
+      "name": "kyb-watch",
+      "binary": "/usr/bin/kyb-svc-fixture",
+      "args": ["conwait", "4", "agnoshi", "kyb-once", "kyb-short"],
+      "type": "oneshot",
+      "restart": "never",
+      "depends_on": ["kyb-con-a", "kyb-once", "kyb-short", "kyb-rootlive"]
+    }
+  ]
+}
+SESSEOF
+    ( cd "$stage" && find . | cpio -o -H newc 2>/dev/null | gzip > "${stage}.cpio.gz" )
+}
+_stage_session initramfs-session "  \"emergency_require_auth\": true,
+  \"emergency_password_hash\": \"$(printf 'hunter2' | sha256sum | awk '{print $1}')\","
+_stage_session initramfs-session-open '  "emergency_require_auth": false,'
+echo "  staged failed-daimon fixtures (an emergency shell beside a console session, with a password and without)"
 
 cd "${INITRAMFS_DIR}"
 # GNU cpio only. This used to prefer bsdcpio (libarchive) where present and

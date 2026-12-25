@@ -31,6 +31,7 @@ include "src/lib/reaper.cyr"
 include "src/lib/privdrop.cyr"
 include "src/lib/mount.cyr"
 include "src/lib/cgroup.cyr"
+include "src/lib/loopback.cyr"
 include "src/lib/eventloop.cyr"
 include "src/lib/notify.cyr"
 include "src/lib/seccomp.cyr"
@@ -432,7 +433,7 @@ fn _load_config_inner(want_services) {
     _cfg_saw_services = scount;
     if (scount > 0) {
         # The collision and depends_on rules live in svc_config.cyr, where the suite
-        # can run them: the harnesses boot `recovery`, which has no built-ins.
+        # can run them: no harness boots a configured service named like a built-in.
         var defaults = default_services(config_boot_mode(cfg));
         var dst = config_services(cfg);
         var registered = cfg_merge_services(svcs, defaults, dst);
@@ -611,6 +612,71 @@ fn _emerg_envp(esc) {
     return envp;
 }
 
+# How long a console session gets to exit on SIGTERM before argonaut sends SIGKILL.
+enum ConsoleSession { CON_SESSION_STOP_MS = 1000; }
+
+# Every service start_services has tried to start, as cstrs, in the order it did: a
+# dependency before its dependents. 0 until the waves run. A dependency cycle starts
+# nothing and leaves it 0.
+var g_start_order = 0;
+
+# Stop the services whose group can open the console, and return the names of those that
+# were running, as cstrs, in the order they were started. 1.13.0.
+#
+# ⚠ A SESSION WOULD READ THE EMERGENCY PASSWORD. agnos-init gives /dev/console to
+# agnoshi's group, and the service waves run before the required service stages are
+# judged. So when daimon's stage fails, agnoshi, uid 1000, has been started and reads
+# the terminal the password prompt is about to use, and the line typed at the prompt
+# goes to it. Taking the group back from the node would not help once its descriptor is
+# open. So the session is stopped, and whatever it forked with it: a child may hold the
+# terminal too, and in a session of its own no signal to agnoshi reaches it.
+#
+# A service that has finished has no process to stop, and one it left behind reads just
+# as well, so its cgroup is killed too. It is not started again: it had done its work.
+# ⚠ A PID IN THE RECORD DOES NOT SAY THAT THE SERVICE RUNS. No reactor has swept yet, so
+# one that has exited since its start still has its pid there. svc_has_exited asks the
+# process, and the exit is left for the reactor, which reaps it and applies the restart
+# policy when the boot goes on.
+#
+# ⚠ WHO RUNS IS SETTLED BEFORE THE FIRST STOP, because a service may exit when one that
+# used it goes. Then dependents stop first, and what they need starts first again:
+# argonaut refuses a start whose dependency is not running and nothing tries it again, so
+# in any other order a service that needs another of these stayed down until the next boot.
+#
+# Before the waves (an edge refusal, phase 6c) nothing runs, and this finds nothing.
+fn console_sessions_stop() {
+    var running = vec_new();
+    if (g_start_order == 0) { return running; }
+    var group = vec_new();
+    for (var i = 0; i < vec_len(g_start_order); i = i + 1) {
+        var name_cs = vec_get(g_start_order, i);
+        var ms = init_get_service(g_init, name_cs);
+        if (svc_in_console_group(managed_svc_def(ms)) == 0) { continue; }
+        vec_push(group, name_cs);
+        if (managed_svc_pid(ms) > 0 && svc_has_exited(ms) == 0) { vec_push(running, name_cs); }
+    }
+    for (var si = vec_len(running) - 1; si >= 0; si = si - 1) {
+        init_stop_service(g_init, vec_get(running, si), CON_SESSION_STOP_MS);
+        klog2("emergency shell: console session stopped: ", vec_get(running, si));
+    }
+    for (var gi = 0; gi < vec_len(group); gi = gi + 1) { kill_cgroup(vec_get(group, gi)); }
+    return running;
+}
+
+# Start them again, in the order they were first started, once the recovery shell has
+# exited and the boot goes on.
+fn console_sessions_start(stopped) {
+    for (var i = 0; i < vec_len(stopped); i = i + 1) {
+        var name_cs = vec_get(stopped, i);
+        if (init_start_service(g_init, name_cs) > 0) {
+            klog2("console session started again: ", name_cs);
+        } else {
+            klog2("console session FAILED to start again: ", name_cs);
+        }
+    }
+    return 0;
+}
+
 fn drop_to_emergency() {
     klog("=== ENTERING EMERGENCY MODE ===");
 
@@ -641,6 +707,7 @@ fn drop_to_emergency() {
     # is why no password could ever be entered between 1.5.4 and 1.5.8, and
     # why an edge board with a hash configured reboot-looped. 1.5.8.
     var con = console_open_rw();
+    var sessions = 0;
 
     if (need_auth == 1) {
         klog("emergency shell: authentication required");
@@ -680,6 +747,9 @@ fn drop_to_emergency() {
             kmsg("kybernet: emergency auth impossible - no console; halting rather than reboot-looping");
             while (1 == 1) { sys_pause(); }
         }
+        # Before the prompt, and after the two ways out that never prompt: a board
+        # with no credential keeps the session it has.
+        sessions = console_sessions_stop();
         # 512, not 256: scripts/mkcred.sh recommends a multi-word passphrase
         # and caps the password at 256 bytes, so the prompt must be able to
         # accept every credential the provisioning tool can mint, with room
@@ -711,6 +781,9 @@ fn drop_to_emergency() {
             while (1 == 1) { sys_pause(); }
         }
         klog("emergency shell: authenticated");
+    } else {
+        # No password, but the recovery shell reads the same terminal.
+        sessions = console_sessions_stop();
     }
 
     var shell_path = load64(esc);
@@ -781,6 +854,7 @@ fn drop_to_emergency() {
     # the system.
     if (con >= 0) { sys_close(con); }
 
+    console_sessions_start(sessions);
     return 0;
 }
 
@@ -1257,6 +1331,7 @@ fn start_services() {
     # never attempted, and conflating the two would make the emergency-shell
     # heuristic fire on a single root cause multiplied by its fan-out.
     var failed_names = vec_new();
+    g_start_order = vec_new();
     var nwaves = vec_len(waves);
     for (var wi = 0; wi < nwaves; wi = wi + 1) {
         var wave = vec_get(waves, wi);
@@ -1371,6 +1446,7 @@ fn start_services() {
             # its limits must already exist when argonaut forks.
             _prepare_service_cgroup(name_cs);
 
+            vec_push(g_start_order, name_cs);
             var pid = init_start_service(g_init, name_cs);
             if (pid > 0) {
                 klog2("  started: ", name_cs);
@@ -1836,6 +1912,16 @@ fn kybernet_run() {
 
     # Phase 3b: Initialize structured logging (needs /var/log)
     slog_init();
+
+    # Phase 3c: Raise the loopback interface (1.13.0), before any service can listen on
+    # it or be probed through it.
+    var lo_r = loopback_up();
+    if (lo_r == 0) {
+        klog("loopback interface up");
+    } else {
+        klog2("WARNING: loopback interface not up, 127.0.0.1 is unreachable - errno ", _u64_str(0 - lo_r));
+        kmsg2("kybernet: loopback interface not up, 127.0.0.1 is unreachable - errno ", _u64_str(0 - lo_r));
+    }
 
     # Phase 4: Signals
     var sfd_rt, sfd_rv = setup_signals();

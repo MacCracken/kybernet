@@ -21,7 +21,7 @@
 # where the bug did not exist.
 #
 # TWO HALVES:
-#   1. Run the unit suite under qemu-aarch64. Assert `0 failed` AND the COUNT,
+#   1. Run the unit suite under qemu-aarch64. Assert `, 0 failed` AND the COUNT,
 #      because a suite that silently shrinks passes `0 failed` trivially
 #      (same reasoning as ci.yml's native Test step).
 #   2. Run qemu/aarch64-syscall-probe.cyr, which asserts the boot-critical
@@ -61,9 +61,10 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-# The primitives cyrius 6.5.35's aarch64 backend is known to mis-emit.
-# Comma-separated, sorted. Empty means "expect a fully correct toolchain".
-# Empty since 1.6.19 (cyrius 6.5.36) — see the block above.
+# The primitives the pinned cyrius's aarch64 backend is known to mis-emit, as the
+# default after the `-`. Comma-separated, sorted. Empty means "expect a fully correct
+# toolchain". Empty since 1.6.19 (cyrius 6.5.36) — see the block above. ⚠ release.yml
+# reads the default from this line; keep its shape.
 KNOWN_BROKEN="${AARCH64_KNOWN_BROKEN-}"
 
 WORK="$(mktemp -d)"
@@ -107,8 +108,11 @@ CYRIUS_DCE=1 cyrius build --aarch64 src/test.cyr "$WORK/test-aarch64" > "$WORK/b
 
 # The suite is pure logic plus a few live syscalls; 300 s is generous under
 # emulation and still bounds a hang.
-if ! timeout 300 "$QEMU" "$WORK/test-aarch64" > "$WORK/test.out" 2>&1; then
-    rc=$?
+# `|| rc=$?`, not `if ! …; then rc=$?`: there `!` has already turned the status into 0,
+# so until 1.13.0 this reported "exited 0" for every crash and every hang.
+rc=0
+timeout 300 "$QEMU" "$WORK/test-aarch64" > "$WORK/test.out" 2>&1 || rc=$?
+if [ "$rc" -ne 0 ]; then
     echo "  FAIL: the aarch64 unit suite exited $rc"
     if [ "$rc" = "139" ]; then
         echo "        139 = SIGSEGV. A crash under emulation is a crash on silicon."
@@ -120,7 +124,7 @@ if ! timeout 300 "$QEMU" "$WORK/test-aarch64" > "$WORK/test.out" 2>&1; then
 fi
 
 SUMMARY="$(tail -1 "$WORK/test.out" 2>/dev/null || true)"
-if ! printf '%s' "$SUMMARY" | grep -qE '^[0-9]+ passed,'; then
+if ! grep -qE '^[0-9]+ passed,' <<< "$SUMMARY"; then
     echo "  FAIL: no test summary line — the suite did not report."
     tail -15 "$WORK/test.out" || true
     fail=1
@@ -159,7 +163,7 @@ else
         echo "        because src/test.cyr has arch-gated assertions (rule 49)."
         echo "        Deleting the line is not a way past this gate."
         fail=1
-    elif ! printf '%s' "$SUMMARY" | grep -q '0 failed'; then
+    elif ! grep -q ' passed, 0 failed' <<< "$SUMMARY"; then   # not "0 failed": "10 failed" holds it
         echo "  FAIL: aarch64 suite has failures: $SUMMARY"
         grep -E '^\s*FAIL' "$WORK/test.out" | head -20 || true
         fail=1

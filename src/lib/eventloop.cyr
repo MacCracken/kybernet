@@ -59,9 +59,9 @@ enum EpollEventAbi {
 # them within the current iteration (main.cyr's loop does).
 enum EpollLimits { EPOLL_MAX_EVENTS = 32; }
 
-var _ep_raw[512];      # EPOLL_MAX_EVENTS * 16 — worst-case (aarch64) stride
-var _ep_slots[512];    # EPOLL_MAX_EVENTS * 16 — {token, flags} pairs
-var _ep_results = 0;   # reusable vec of _ep_slots pointers
+var _ep_raw: u8[EPOLL_MAX_EVENTS * 16];     # bytes: worst-case (aarch64) stride
+var _ep_slots: i64[EPOLL_MAX_EVENTS * 2];   # slots: {token, flags} pairs
+var _ep_results = 0;                        # reusable vec of _ep_slots pointers
 
 # The two interval timerfds registered by eventloop_setup.
 #

@@ -43,6 +43,12 @@
 # the gate FAILS with the reason (standing rule 32): a flag is cleared only by
 # evidence. It needs tags in the checkout, so CI fetches them.
 #
+# Each tree is built by the cyrius IT pins (1.13.0), so a toolchain move is part of
+# what is compared: its cost, if it has one, is confirmed like any other. Until then
+# two pins were refused and every flag stood, on whatever machine, so a release that
+# moved the pin could not pass this gate in CI. A pin that is not installed is
+# installed beside the active one.
+#
 # Raw (unscaled) ns/op is what goes into the CSV — the history stays a record
 # of what was actually measured, and the scale is recomputed from the stored
 # calibration row on every run.
@@ -98,17 +104,18 @@ RUNS="${RUNS:-3}"
 # 1.6.8 unexplained +12.6%) and the second on `strlen(52 chars)` (1.6.3, filed
 # unexplained). roadmap.md asked for exactly this decision: make them
 # layout-insensitive, or accept they are not gateable and exempt them WITH THE
-# REASON STATED. They are exempted here, and the reason is above.
+# REASON STATED. Both were exempted here, for the reason above; `strlen` has
+# been gated again since 1.9.0, so one name is left.
 #
-# ⚠ THE EXEMPTION IS NARROW AND MUST STAY NARROW. Their raw ns/op still goes to
-# the CSV, they are still COUNTED (so deleting one still fails the suite-shrank
-# check), and they are printed as `layout` on every run so nobody forgets they
-# are unguarded. This is not a general escape hatch: adding a name here needs
-# the same inert-padding experiment, in the commit that adds it.
+# ⚠ THE EXEMPTION IS NARROW AND MUST STAY NARROW. The raw ns/op still goes to
+# the CSV, the benchmark is still COUNTED (so deleting it still fails the
+# suite-shrank check), and a rise the gate would flag is printed as `layout`
+# instead. This is not a general escape hatch: adding a name here needs the
+# same inert-padding experiment, in the commit that adds it.
 LAYOUT_SENSITIVE="is_mounted(/proc, 2KiB fixed table)"
 
 _is_layout_sensitive() {
-    printf '%s\n' "$LAYOUT_SENSITIVE" | grep -qxF "$1"
+    grep -qxF "$1" <<< "$LAYOUT_SENSITIVE"
 }
 CALIB_NAME="_calibration (reference loop)"
 
@@ -445,7 +452,24 @@ fi
 # --- the same-machine A/B ---------------------------------------------------
 # See the header. Every failure below returns non-zero with its reason, so a flag
 # stands unless both trees really ran here and agreed.
-_pin_of() { grep -m1 '^cyrius = ' "$1" || true; }
+_pin_of() { sed -nE 's/^cyrius = "([^"]+)".*/\1/p' "$1" | head -1 || true; }
+
+# Does the cyrius on PATH run the version the tree $1 pins? The wrapper picks it by the
+# manifest, and falls back to the active one when it is not installed.
+_runs_its_pin() {
+    local pin; pin=$(_pin_of "$1/cyrius.cyml")
+    [ -n "$pin" ] && [ "$(cd "$1" && "$CYRB" --version 2>/dev/null | head -1 || true)" = "cyrius $pin" ]
+}
+
+# Install cyrius $1 beside the active version, with the installer CI uses.
+_install_beside() {
+    echo "A/B: installing cyrius $1 beside the active version"
+    curl -sSf --retry 5 --retry-all-errors -o "$AB_DIR/.install.sh" \
+        https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh || return 1
+    CYRIUS_NO_ACTIVATE=1 CYRIUS_VERSION="$1" sh "$AB_DIR/.install.sh" > "$AB_DIR/.install.log" 2>&1 && return 0
+    tail -5 "$AB_DIR/.install.log" || true
+    return 1
+}
 
 # Per-benchmark minimum across every run in a log, as "<ns><TAB><name>".
 _mins_of() {
@@ -472,17 +496,21 @@ _ab_gate() {
         echo "A/B: could not unpack '${base}', so the flags stand"
         return 1
     fi
-    # Under another toolchain the two trees differ by compiler as well as by
-    # source, and only the installed one can build them both.
-    if [ "$(_pin_of cyrius.cyml)" != "$(_pin_of "$AB_DIR/cyrius.cyml")" ]; then
-        echo "A/B: ${base} pins another cyrius ($(_pin_of "$AB_DIR/cyrius.cyml")), so the flags stand"
+    if ! _runs_its_pin "$AB_DIR"; then
+        _install_beside "$(_pin_of "$AB_DIR/cyrius.cyml")" || true
+    fi
+    # Checked, not assumed: a fall-back to the active version would compare one
+    # toolchain with itself and call it the move.
+    if ! _runs_its_pin "$AB_DIR" || ! _runs_its_pin .; then
+        echo "A/B: cannot run ${base} on cyrius $(_pin_of "$AB_DIR/cyrius.cyml") and this tree on $(_pin_of cyrius.cyml), so the flags stand"
         return 1
     fi
     if ! (cd "$AB_DIR" && "$CYRB" deps >/dev/null 2>&1); then
         echo "A/B: could not resolve ${base}'s deps, so the flags stand"
         return 1
     fi
-    echo "A/B: ${#FLAGGED[@]} flag(s), ${AB_ROUNDS} interleaved rounds against ${base} on this machine"
+    echo "A/B: ${#FLAGGED[@]} flag(s), ${AB_ROUNDS} interleaved rounds on this machine:"
+    echo "     ${base} (cyrius $(_pin_of "$AB_DIR/cyrius.cyml")) against this tree (cyrius $(_pin_of cyrius.cyml))"
     a_log="$AB_DIR/.ab-base.log"; b_log="$AB_DIR/.ab-head.log"
     : > "$a_log"; : > "$b_log"
     for _r in $(seq 1 "$AB_ROUNDS"); do

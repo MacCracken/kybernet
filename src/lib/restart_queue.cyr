@@ -24,12 +24,13 @@
 # static (1.4.2 MEDIUM-7). A vec here would grow the bump arena on every
 # crash, forever.
 #
-# `var X[N]` is N BYTES, not slots (standing rule 2): 64 entries × 8 bytes.
+# One slot per entry. Until 1.13.0 each was `[512]`, 64 entries times 8 bytes, but a
+# global `[N]` is N slots, so each took eight times what it used (standing rule 2).
 
 enum RestartQueueLimits { RESTART_QUEUE_MAX = 64; }
 
-var _rq_name[512];   # RESTART_QUEUE_MAX * 8 — service-name cstr pointers
-var _rq_at[512];     # RESTART_QUEUE_MAX * 8 — restart_at, monotonic ms
+var _rq_name: i64[RESTART_QUEUE_MAX];   # service-name cstr pointers
+var _rq_at: i64[RESTART_QUEUE_MAX];     # restart_at, monotonic ms
 var _rq_len = 0;
 
 fn restart_queue_len() { return _rq_len; }

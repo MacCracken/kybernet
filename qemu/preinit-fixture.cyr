@@ -36,6 +36,11 @@
 # (1.11.1) boots Debian's cloud kernel, which builds its TPM driver, virtio-blk and
 # xts as modules too, so that board's disks are virtio-blk and it needs no RAM disk.
 #
+# NO CAP_NET_ADMIN (1.13.0). When the board ships /kyb-board/no-net-admin, this drops
+# that capability from the bounding set, so the exec leaves PID 1 without it and the
+# kernel refuses to raise the loopback interface: EPERM, 1. It is the one way a gate has
+# to make phase 3c fail, and the aarch64 edge pass requires the warning and the boot.
+#
 # ⚠ A BOARD THAT WAS NOT PREPARED MUST NOT READ AS A VERDICT. An empty RAM disk
 # fails verification, so a copy that failed quietly would make every
 # corrupted-image assertion pass for the wrong reason. The last line printed before
@@ -161,7 +166,7 @@ fn copy_to(src, dst, shown) {
 # finit_module(2). Not in the stdlib, so each arch names its own number (1.11.1 added
 # aarch64's, for its TPM board). ⚠ aarch64's 273 is x86's set_robust_list, and a gated
 # native number is what standing rule 1 warns the syscall ladder can rewrite. At cyrius
-# 6.7.18 `qemu-aarch64 -strace` shows 273 issuing finit_module, as a literal and as a
+# 6.7.24 `qemu-aarch64 -strace` shows 273 issuing finit_module, as a literal and as a
 # variable. Check it again at every toolchain bump.
 #ifdef CYRIUS_ARCH_X86
 var SYS_FINIT_MODULE_NR = 313;
@@ -214,6 +219,16 @@ fn load_modules() {
     return 0;
 }
 
+# prctl's PR_CAPBSET_DROP and the capability's number (linux/prctl.h, capability.h).
+enum BoardCaps { FX_CAPBSET_DROP = 24; FX_CAP_NET_ADMIN = 12; }
+
+fn drop_net_admin() {
+    if (sys_access("/kyb-board/no-net-admin", 0) != 0) { return 0; }
+    var r = sys_prctl(FX_CAPBSET_DROP, FX_CAP_NET_ADMIN, 0, 0, 0);
+    if (r != 0) { return fail("cannot drop", "CAP_NET_ADMIN", r); }
+    return 0;
+}
+
 # A RAM disk is filled only when the board ships the image for it.
 fn copy_if(src, dst, shown) {
     if (sys_access(src, 0) != 0) { return 0; }
@@ -228,6 +243,7 @@ fn main() {
         load_modules();
         copy_if("/kyb-board/data.img", "/kyb-preinit-dev/ram0", "/dev/ram0");
         copy_if("/kyb-board/hash.img", "/kyb-preinit-dev/ram1", "/dev/ram1");
+        drop_net_admin();
         var u = sys_umount2(PRIV, MNT_DETACH_FLAG);
         if (u != 0) { fail("cannot detach", PRIV, u); }
     } else {

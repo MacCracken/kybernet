@@ -182,7 +182,8 @@ while IFS=$'\t' read -r name mtag; do
     fi
     # ⚠ cyrius 6.6.20 (its CVE-83 fix) KEEPS the old tag's commit row after a
     # tag bump and adds the new one beside it, so a re-resolve alone leaves
-    # two rows and cannot fix the lock. Only deleting the lock re-pins.
+    # two rows and cannot fix the lock. Only deleting the lock re-pins. Still so at
+    # 6.7.24, where `cyrius deps` prints a note for each row it keeps (since 6.7.12).
     # Filed: cyrius 2026-10-12-deps-keeps-a-stale-commit-row-after-a-tag-change.md
     nrows=$(printf '%s\n' "$lsha" | grep -c .)
     if [ "$nrows" -gt 1 ]; then

@@ -32,8 +32,11 @@ jobs:
           # patra / sigil / libro CI.
           CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
           echo "Installing Cyrius $CYRIUS_VERSION"
-          curl -sSf https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh | \
-            CYRIUS_VERSION="$CYRIUS_VERSION" sh
+          # Downloaded, then run (1.13.0): a pipe takes the shell's status, and a shell
+          # given an empty or a cut-off script can answer 0.
+          curl -sSf --retry 5 --retry-all-errors -o "$RUNNER_TEMP/install.sh" \
+            https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh
+          CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/install.sh"
           echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
 
       - name: Resolve dependencies + verify the COMMITTED lock
@@ -310,7 +313,8 @@ jobs:
         # the same commit that adds the tests.
         run: |
           cyrius test src/test.cyr 2>&1 | tee /tmp/test_output
-          tail -1 /tmp/test_output | grep -E "^[0-9]+ passed," | grep -q "0 failed"
+          # ", 0 failed": the bare words also match "10 failed".
+          tail -1 /tmp/test_output | grep -qE "^[0-9]+ passed, 0 failed"
           COUNT=$(tail -1 /tmp/test_output | sed -E 's/^([0-9]+) passed.*/\1/')
           FLOOR=$(grep -oE '\(([0-9]+) tests must pass\)' CLAUDE.md | grep -oE '[0-9]+' | head -1)
           if [ -z "$FLOOR" ]; then echo "ERROR: could not read the test floor from CLAUDE.md"; exit 1; fi
@@ -465,12 +469,52 @@ jobs:
           hits=$(grep -rn 'syscall( *60' src/lib/ 2>/dev/null || true)
           [ -n "$hits" ] && { echo "FAIL: direct exit syscall in lib module"; echo "$hits"; FAIL=1; }
           scan "raw system()" 'system[[:space:]]*\('
-          # Unbounded stack buffers (>= 64KB → require heap review).
-          awk -F: '
-            /var [A-Za-z_][A-Za-z0-9_]*\[[0-9]+\]/ {
-              match($0, /\[[0-9]+\]/); s=substr($0,RSTART+1,RLENGTH-2); n=s+0;
-              if (n >= 65536) print FILENAME":"NR": large stack buffer ("n" bytes): "$0
-            }' src/*.cyr src/lib/*.cyr 2>/dev/null | tee /tmp/bigbuf.txt
+          # A buffer of 64 KB or more needs a review: the heap instead, or a line in `seen`.
+          # Counted in BYTES, as the compiler lays them out (standing rule 2): `var X[N]` is
+          # N bytes in a function and N eight-byte slots at module scope, and `var X: T[N]`
+          # is N times T in both. N is numbers and the constants of src/, multiplied.
+          # ⚠ A SIZE THIS CANNOT WORK OUT FAILS, AND SO DOES A SCAN THAT READS NOTHING. Until
+          # 1.13.0 only `var X[digits]` was read, so a typed array or a named size went by
+          # without a word however large it was, and a slot counted as one byte.
+          awk '
+            BEGIN {
+              w["u8"] = w["i8"] = 1; w["u16"] = w["i16"] = 2
+              w["u32"] = w["i32"] = w["f32"] = 4; w["u64"] = w["i64"] = w["f64"] = 8
+              k["STAT_BUFSZ"] = 144     # from the stdlib, which this job does not install
+              seen["_AD_PW"] = 65536    # /etc/passwd, in agnos-init, which runs once and exits
+            }
+            { line = $0; sub(/#.*/, "", line) }
+            pass == 1 {
+              while (match(line, /[A-Z][A-Z0-9_]* = [0-9]+;/)) {
+                split(substr(line, RSTART, RLENGTH - 1), c, " = ")
+                if (c[2] + 0 > k[c[1]] + 0) k[c[1]] = c[2] + 0
+                line = substr(line, RSTART + RLENGTH)
+              }
+              next
+            }
+            {
+              slot = (line ~ /^[^ ]/) ? 8 : 1
+              while (match(line, /(^|[^A-Za-z0-9_])var +[A-Za-z_][A-Za-z0-9_]* *(: *[A-Za-z_][A-Za-z0-9_]* *)?\[[^]]*\]/)) {
+                d = substr(line, RSTART, RLENGTH); line = substr(line, RSTART + RLENGTH)
+                sub(/^[^v]?var +/, "", d)
+                name = d; sub(/[^A-Za-z0-9_].*/, "", name)
+                type = ""
+                if (d ~ /:/) { type = d; sub(/^[^:]*: */, "", type); sub(/ *\[.*/, "", type) }
+                size = d; sub(/^[^[]*\[/, "", size); sub(/\]$/, "", size)
+                bytes = (type == "") ? slot : w[type] + 0
+                m = split(size, f, "*")
+                for (i = 1; i <= m; i++) {
+                  gsub(/ /, "", f[i])
+                  bytes *= (f[i] ~ /^[0-9]+$/) ? f[i] : k[f[i]] + 0
+                }
+                count++
+                if (bytes == 0) print FILENAME":"FNR": buffer size not worked out: "$0
+                else if (bytes >= 65536 && bytes > seen[name] + 0) print FILENAME":"FNR": large buffer ("bytes" bytes): "$0
+              }
+            }
+            END { print "buffers read: " count + 0 > "/dev/stderr"; exit (count ? 0 : 2) }
+          ' pass=1 src/*.cyr src/lib/*.cyr pass=2 src/*.cyr src/lib/*.cyr > /tmp/bigbuf.txt
+          cat /tmp/bigbuf.txt
           [ -s /tmp/bigbuf.txt ] && FAIL=1
           # Informational counts — fd hygiene tracking.
           OPENS=$(grep -rn 'sys_open' src/ 2>/dev/null | awk -F: '
@@ -486,11 +530,11 @@ jobs:
   qemu-harness:
     name: QEMU PID-1 harness (best-effort)
     runs-on: ubuntu-latest
-    # KVM is mandatory, not optional: sakshi's clock_init hard-requires
-    # invariant TSC (CPUID 80000007h EDX bit 8), and QEMU's TCG software
-    # engine does NOT implement that bit — `+invtsc` is silently dropped
-    # under TCG and the boot panics ("Attempted to kill init"). So we must
-    # use real KVM. GitHub-hosted Linux runners DO expose /dev/kvm (Azure
+    # KVM is mandatory, not optional: the harness holds kybernet to a boot
+    # budget in milliseconds, which under QEMU's software engine would measure
+    # the emulator. (Until 1.13.0 the board could not run there at all: sakshi
+    # ended PID 1 on a CPU without an invariant TSC.) GitHub-hosted Linux
+    # runners DO expose /dev/kvm (Azure
     # nested virt) but leave it root-only; this job installs qemu, opens
     # /dev/kvm perms (the same udev rule the android-emulator-runner action
     # uses), unlocks the host kernel image, then runs the real PID-1 boot.
@@ -578,8 +622,11 @@ jobs:
         run: |
           set -e
           CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
-          curl -sSf https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh | \
-            CYRIUS_VERSION="$CYRIUS_VERSION" sh
+          # Downloaded, then run (1.13.0): a pipe takes the shell's status, and a shell
+          # given an empty or a cut-off script can answer 0.
+          curl -sSf --retry 5 --retry-all-errors -o "$RUNNER_TEMP/install.sh" \
+            https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh
+          CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/install.sh"
           echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
 
       - name: Resolve deps + build kybernet

@@ -23,7 +23,7 @@
 # at "FATAL: required boot stage failed: "), so the `plen ≤ 254`
 # precondition holds. Promote to MEDIUM and clamp if a non-literal
 # prefix ever reaches these fns.
-var _logbuf[256];
+var _logbuf: u8[256];
 
 # Console-logging gate for `log_to_console` (1.6.4).
 #
@@ -76,6 +76,17 @@ fn kmsg(msg) {
     var fd = sys_open("/dev/kmsg", O_WRONLY | O_CLOEXEC, 0);
     if (fd >= 0) {
         sys_write(fd, msg, strlen(msg));
+        sys_close(fd);
+    }
+    return 0;
+}
+
+# `prefix` and `msg` as one line in dmesg. One write, because /dev/kmsg makes a record of
+# each. 1.13.0.
+fn kmsg2(prefix, msg) {
+    var fd = sys_open("/dev/kmsg", O_WRONLY | O_CLOEXEC, 0);
+    if (fd >= 0) {
+        _log_write(fd, prefix, strlen(prefix), msg);
         sys_close(fd);
     }
     return 0;
@@ -145,7 +156,7 @@ fn slog_init() {
 # scratch is: slog runs on every klog/klog2, PID 1 runs for months, and
 # the bump arena never gives memory back. SLOG_CAP leaves 8 bytes of
 # tail room so the closing `"}\n` always fits.
-var _slogbuf[1024];
+var _slogbuf: u8[1024];
 enum SlogLimits { SLOG_CAP = 1016; }
 
 # Append a cstr literal verbatim (callers pass only trusted literals).

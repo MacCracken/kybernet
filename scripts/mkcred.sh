@@ -173,7 +173,7 @@ SALT_BYTES=$((10#$SALT_BYTES)); TAG_BYTES=$((10#$TAG_BYTES))
 # here — qemu/mkcred-fixture.cyr mints the gate's credential with sigil's own
 # Argon2id, precisely so a release gate never depends on a host capability.
 command -v openssl >/dev/null 2>&1 || die "openssl not found (need 3.2+ for ARGON2ID)"
-openssl list -kdf-algorithms 2>/dev/null | grep -qi ARGON2ID \
+grep -qi ARGON2ID <<< "$(openssl list -kdf-algorithms 2>/dev/null)" \
     || die "this openssl has no ARGON2ID KDF — need OpenSSL 3.2 or newer ($(openssl version))"
 
 # --- password ----------------------------------------------------------------

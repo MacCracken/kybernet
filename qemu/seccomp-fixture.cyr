@@ -147,21 +147,15 @@ fn probe_getpid() {
 # conversion. Writing the aarch64 number here instead would be wrong — 73 is
 # claimed by the ladder as x86 `flock`.
 #
-# clock_gettime is native on both and already on the allowlist, so the
-# measurement itself cannot be what fails.
-#ifdef CYRIUS_ARCH_X86
-var SC_CLOCK_GETTIME = 228;
-#endif
-#ifdef CYRIUS_ARCH_AARCH64
-var SC_CLOCK_GETTIME = 113;
-#endif
+# clock_gettime is already on the allowlist, so the measurement itself cannot be
+# what fails.
 
 # GLOBAL scope: `var X[N]` is N SLOTS, i.e. N * 8 bytes (standing rule 2), so a
 # struct timespec {sec, nsec} is [2] and NOT [16].
 var _SC_TS[2];
 
 fn _mono_ms() {
-    if (syscall(SC_CLOCK_GETTIME, 1, &_SC_TS) < 0) { return 0 - 1; }
+    if (sys_clock_gettime(1, &_SC_TS) < 0) { return 0 - 1; }
     return load64(&_SC_TS) * 1000 + load64(&_SC_TS + 8) / 1000000;
 }
 

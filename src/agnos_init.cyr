@@ -17,7 +17,7 @@ fn main() {
     agnos_dirs_set_log(2, 1);
     var failed = agnos_dirs_setup("");
     # The devices the compositor opens, to the groups it holds (1.12.0), and the console
-    # to the interactive user's group, for agnoshi (unreleased). Reported, never a
+    # to the interactive user's group, for agnoshi (1.13.0). Reported, never a
     # failure: see agnos_devices_grant.
     agnos_devices_grant("");
     if (failed != 0) {

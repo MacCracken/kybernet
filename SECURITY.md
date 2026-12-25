@@ -15,8 +15,8 @@ We will acknowledge receipt within 48 hours and provide a timeline for a fix.
 
 | Version | Supported |
 |---------|-----------|
-| 1.5.x   | ✅ Fixes land on the latest patch |
-| ≤ 1.4.x | ❌ Upgrade to 1.5.x |
+| 1.13.x   | ✅ Fixes land on the latest patch |
+| ≤ 1.12.x | ❌ Upgrade to 1.13.x |
 
 Kybernet has no long-term-support branch. Fixes go to the tip and ship as a new patch
 release; there is no backporting.
@@ -47,14 +47,15 @@ Out of scope, or handled elsewhere:
   sigil). Cross-post here if kybernet's use of the dep is what makes it exploitable.
 - **The Cyrius toolchain** — report to the cyrius repo.
 - **Physical-access attacks that verified boot does not claim to stop.** The emergency
-  password hash lives in `config.json` on the rootfs; on a non-edge board that file is
-  not integrity-protected, and an attacker who can write it can disable the gate. The
-  hash is also an **unsalted SHA-256** — trivially brute-forced offline by anyone who
-  can read it. Hardening that is tracked as roadmap v1.5.9. Neither is a vulnerability
-  report; both are known and documented.
+  password's record lives on the rootfs, in `/etc/kybernet/emergency.cred` (0600) or in the
+  world-readable `config.json`. On a non-edge board neither file is integrity-protected, and
+  an attacker who can write them can disable the gate. The record is Argon2id since 1.5.9,
+  but the older **unsalted SHA-256** digest still verifies, and anyone who can read one can
+  brute-force it offline. Neither is a vulnerability report; both are known and documented.
 - **PCR baseline mismatches**, which are reported and deliberately not enforced — a
   firmware or kernel update legitimately changes PCR 7/14, and enforcement would turn a
-  routine signed upgrade into a fleet-wide refusal to boot. See the roadmap.
+  routine signed upgrade into a fleet-wide refusal to boot. What enforces is the sealing: a
+  LUKS2 volume enrolled to PCR 7 + 15 gives no key to another boot chain or another root.
 
 ## What a good report looks like
 

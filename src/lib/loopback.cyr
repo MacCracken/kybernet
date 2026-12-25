@@ -1,0 +1,46 @@
+# kybernet/loopback.cyr — bring up the loopback interface (1.13.0)
+#
+# The kernel makes `lo` but leaves it down, and nothing else on an AGNOS board raises it.
+# While it is down 127.0.0.1 answers ENETUNREACH, so every health_check and ready_check
+# of a service listening there fails. daimon's ready_check is one, and its boot stage is
+# required, so a board running argonaut's own services ended in the emergency shell. No
+# gate had run those services before the minimal-board pass. systemd's PID 1 does the
+# same job. The kernel gives `lo` its addresses itself when the interface comes up.
+#
+# struct ifreq is 40 bytes: the name in the first 16, then a union whose flags are a
+# 16-bit word. Both ioctl numbers are the same on every arch (linux/sockios.h).
+enum IfaceIoctl {
+    IFREQ_SIZE = 40;
+    IFREQ_FLAGS = 16;         # offset, and the most a name may take with its NUL
+    KYB_SIOCGIFFLAGS = 0x8913;
+    KYB_SIOCSIFFLAGS = 0x8914;
+    KYB_IFF_UP = 1;
+    KYB_ENODEV = 19;
+}
+
+# 0 when interface `name` is up, whoever raised it, else a negative errno.
+fn iface_up(name) {
+    var ifr[IFREQ_SIZE];
+    memset(&ifr, 0, IFREQ_SIZE);
+    var n = strlen(name);
+    if (n >= IFREQ_FLAGS) { return 0 - KYB_ENODEV; }   # no interface has so long a name
+    memcpy(&ifr, name, n);
+    var fd = sys_socket(AF_INET, SOCK_DGRAM | O_CLOEXEC, 0);
+    if (fd < 0) { return fd; }
+    var r = sys_ioctl(fd, KYB_SIOCGIFFLAGS, &ifr);
+    if (r == 0) {
+        var flags = load16(&ifr + IFREQ_FLAGS);
+        # Raising one that is up already would need a privilege a container may not have.
+        if ((flags & KYB_IFF_UP) == 0) {
+            store16(&ifr + IFREQ_FLAGS, flags | KYB_IFF_UP);
+            r = sys_ioctl(fd, KYB_SIOCSIFFLAGS, &ifr);
+        }
+    }
+    sys_close(fd);
+    return r;
+}
+
+# The caller reports a failure and boots on: a kernel without IPv4 has no loopback.
+fn loopback_up() {
+    return iface_up("lo");
+}

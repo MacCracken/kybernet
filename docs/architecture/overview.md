@@ -15,7 +15,7 @@ PID 1: kybernet (small, direct syscalls, no libc)
   enforce health checks, watchdog timeouts
   coordinated shutdown via argonaut
 
-Service management library: argonaut (952 assertions across 33 suites)
+Service management library: argonaut (2,124 assertions across 50 suites)
   boot sequencing, service lifecycle
   health checks, watchdog enforcement, crash recovery
   audit logging via libro (SHA-256 hash-linked chain)
@@ -29,8 +29,8 @@ the 1.5.6 aarch64 syscall repairs and the 1.5.7 fail-open exec fix were both
 argonaut-side defects reachable from kybernet's boot path.
 
 What the split actually buys is that the service-management logic is
-independently tested (1,835 assertions in argonaut's own suite at 1.18.0, against
-kybernet's 1,021) and independently versioned, so a change there is reviewed and
+independently tested (2,124 assertions in argonaut's own suite at 1.21.0, against
+kybernet's 1,123) and independently versioned, so a change there is reviewed and
 gated on its own before kybernet pins the tag. That is real value — it is just
 not fault isolation.
 
@@ -48,6 +48,7 @@ Phase 3 : Mount essential filesystems. /proc, /sys, /run and cgroup2 are
           OPTIONAL: a failure is logged and boot continues.
 Phase 3a: Enable cgroup v2 controllers in subtree_control        (1.5.5)
 Phase 3b: Initialize structured logging (needs /var/log)
+Phase 3c: Raise the loopback interface; a failure is logged      (1.13.0)
 Phase 4 : Block signals, create signalfd
 Phase 5 : Create epoll event loop + timerfds
 Phase 5b: Bind the sd_notify socket, publish $NOTIFY_SOCKET      (1.5.4)
@@ -70,7 +71,7 @@ All under `src/lib/`, included by `src/main.cyr`.
 | Module | Purpose |
 |--------|---------|
 | `main.cyr` (src/) | PID 1 entrypoint, boot orchestration, event loop, shutdown |
-| `log.cyr` | `klog` / `klog2` / `kmsg` / `slog` (factored out at 1.2.0) |
+| `log.cyr` | `klog` / `klog2` / `kmsg` / `kmsg2` / `slog` (factored out at 1.2.0) |
 | `cmdline.cyr` | `/proc/cmdline` token scanning (factored out at 1.5.7) |
 | `console.cyr` | stdio redirect; `console_open_rw()` for interactive reads |
 | `termios.cyr` | Console echo suppression — hand-rolled ioctl/termios (1.5.8) |
@@ -78,6 +79,7 @@ All under `src/lib/`, included by `src/main.cyr`.
 | `reaper.cyr` | Zombie reaping via `sys_waitpid(-1, WNOHANG)` |
 | `mount.cyr` | Essential filesystems, data-driven mount table; the mount-table cache, read with the stdlib's `file_read_whole_into` up to 1 MiB (1.7.11; kybernet's own `read_whole.cyr` from 1.7.8) |
 | `cgroup.cyr` | Cgroup v2: controllers, create, limits, delegation, move, kill, cleanup (children first) |
+| `loopback.cyr` | Raises `lo`, so a service on 127.0.0.1 can be reached and probed (1.13.0) |
 | `privdrop.cyr` | Privilege drop: capabilities, supplementary groups, no_new_privs, agnostik bridge |
 | `eventloop.cyr` | epoll multiplexer; arch-gated `struct epoll_event` ABI |
 | `notify.cyr` | sd_notify socket (READY, STOPPING, WATCHDOG, STATUS, RELOADING) |
@@ -95,13 +97,13 @@ All under `src/lib/`, included by `src/main.cyr`.
 Resolved by `cyrius deps` from `cyrius.cyml` and sha256-pinned in `cyrius.lock`;
 `lib/` is gitignored, so the contract is the lock file rather than the bytes on disk.
 
-- **argonaut 1.18.0** — service lifecycle, boot sequencing, health checks, crash
+- **argonaut 1.21.0** — service lifecycle, boot sequencing, health checks, crash
   recovery, audit. Imported as **12 selective modules**, not a dist bundle
   (`src/tmpfiles.cyr` was dropped at 1.6.2: it had no call site in the link set).
-- **agnostik 2.0.0** — shared AGNOS types (`security_context`, `capability_set`,
+- **agnostik 2.0.1** — shared AGNOS types (`security_context`, `capability_set`,
   `cgroup_limits`, `agent_config`)
-- **libro 2.11.3** — cryptographic audit logging (SHA-256 hash-linked chain)
-- **sigil 3.13.15** — a deliberately **thin** surface: ML-DSA, SHA-256, hex, the TPM
+- **libro 2.15.0** — cryptographic audit logging (SHA-256 hash-linked chain)
+- **sigil 3.14.8** — a deliberately **thin** surface: ML-DSA, SHA-256, hex, the TPM
   profile, and (1.5.9) Argon2id. Never the monolith, whose x509/RSA banks add `.bss`
   that DCE cannot strip. The Argon2 profile had the same problem until 3.12.10 moved
   its 352 KB working lane onto the caller's arena — see CHANGELOG [1.5.9].

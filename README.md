@@ -8,7 +8,7 @@
 ┌──────────────────────────────────────────────────────┐
 │                  kybernet (PID 1)                    │
 │                                                      │
-│  log.cyr        — klog / klog2 / kmsg / slog         │
+│  log.cyr        — klog / klog2 / kmsg / kmsg2 / slog │
 │  cmdline.cyr    — /proc/cmdline token scanning       │
 │  console.cyr    — stdio redirect + interactive open  │
 │  termios.cyr    — console echo suppression           │
@@ -40,13 +40,13 @@
 
 ## Build
 
-Requires Cyrius 6.7.18 (`cyriusly install 6.7.18 && cyriusly use 6.7.18`).
+Requires Cyrius 6.7.24 (`cyriusly install 6.7.24 && cyriusly use 6.7.24`).
 
 ```sh
 cyrius deps                                # Resolve deps from cyrius.cyml into lib/
 CYRIUS_DCE=1 cyrius build src/main.cyr build/kybernet   # Build (DCE recommended)
 CYRIUS_DCE=1 cyrius build src/agnos_init.cyr build/agnos-init   # agnos-init (see below)
-cyrius test src/test.cyr                   # Run 1096 tests
+cyrius test src/test.cyr                   # Run 1123 tests
 cyrius bench src/bench.cyr                 # Run benchmarks
 ```
 
@@ -56,37 +56,40 @@ services expect at boot: `/run` is a fresh tmpfs every boot, so `/run/agnos/agen
 `/run/agnos/plugins` and `/run/user/1000` cannot ship in an image. Since 1.12.0 it
 also owns those paths by the numeric ids the services run as, and gives `/dev/fb0` to
 group video (44) and `/dev/input/event*` to group input (104), mode 0660: kybernet runs
-no udev, so devtmpfs makes every node root-only. It grants the nodes present when it
-runs, not devices that appear later. It is installed at `/usr/lib/agnos/agnos-init` and
+no udev, so devtmpfs makes every node root-only. Since 1.13.0 `/dev/console` goes to
+group 1000 the same way, so agnoshi, which runs as that user with `/dev/null` on its stdio,
+can open a session there. It grants the nodes present when it runs, not devices that
+appear later. It is installed at `/usr/lib/agnos/agnos-init` and
 is never linked into PID 1.
 
 ## Modules
 
 | Module | Lines | What |
 |--------|-------|------|
-| main | 2119 | Boot sequence, argonaut init, event loop, emergency shell, shutdown |
-| svc_config | 1513 | JSON → ServiceDefinition; security, limits and edge blocks; config-read classification |
+| main | 2217 | Boot sequence, argonaut init, event loop, emergency shell, shutdown |
+| svc_config | 1568 | JSON → ServiceDefinition; security, limits and edge blocks; config-read classification |
 | edge_boot | 1001 | Verified-boot pre-flight: TPM PCR, dm-verity verify and open, the PCR 15 measure, LUKS2 unlock and cap |
 | emergency_auth | 687 | Argon2id credential: record format, parameter bounds, legacy migration, file-vs-key source |
-| cgroup | 629 | Cgroup v2 controllers, paths, limits, move, kill, teardown |
-| notify | 517 | sd_notify socket (READY, STOPPING, WATCHDOG, STATUS, RELOADING) |
+| cgroup | 731 | Cgroup v2 controllers, paths, limits, move, kill, teardown |
+| notify | 520 | sd_notify socket (READY, STOPPING, WATCHDOG, STATUS, RELOADING) |
 | seccomp | 516 | Seccomp BPF filter builder + loader |
-| privdrop | 408 | Capability dropping + no_new_privs + agnostik bridge |
+| privdrop | 437 | Capability dropping + no_new_privs + agnostik bridge |
 | sandbox | 351 | Landlock filesystem sandboxing (builder pattern) |
 | eventloop | 294 | epoll, timerfds, arch-gated `struct epoll_event` ABI |
-| service_sandbox | 244 | Per-service pre-exec: cgroup join → no_new_privs → caps → Landlock → seccomp |
-| log | 224 | klog / klog2 / kmsg / slog |
+| service_sandbox | 277 | Per-service pre-exec: cgroup join → no_new_privs → caps → Landlock → seccomp |
+| log | 235 | klog / klog2 / kmsg / kmsg2 / slog |
 | boot_stages | 218 | Per-stage work with OK / SKIP / FAIL status |
-| mount | 205 | Data-driven essential mount table; the mount-table cache |
+| mount | 202 | Data-driven essential mount table; the mount-table cache |
 | termios | 109 | Console echo suppression (hand-rolled ioctl/termios) |
 | console | 113 | stdio redirect; interactive `/dev/console` open |
 | reaper | 109 | Non-blocking waitpid loop, structured results |
-| restart_queue | 100 | Deferred restarts, static storage |
+| restart_queue | 101 | Deferred restarts, static storage |
 | signals | 92 | Block 5 signals, create signalfd, classify |
 | console_io | 74 | Bounded line read, integer formatting — testable helpers moved out of main |
 | cmdline | 56 | `/proc/cmdline` token scanning |
+| loopback | 46 | Raises the loopback interface at boot |
 
-**9,318 lines of Cyrius** across `main.cyr` + 20 modules.
+**9,954 lines of Cyrius** across `main.cyr` + 21 modules.
 
 ## Features
 
@@ -114,6 +117,11 @@ is never linked into PID 1.
   its own), llm-gateway as agnos-llm 901:901, aethersafha as agnos with groups video
   and input, and agnoshi as the interactive user 1000. Both harnesses check each
   property from inside a non-root service, against a control arm that lacks it.
+- **A console session on a minimal board (1.13.0)** — kybernet raises the loopback
+  interface, so daimon's ready check on 127.0.0.1 passes, and agnos-init's grant lets
+  agnoshi prompt on `/dev/console` as uid 1000. If the boot falls back to the emergency
+  shell, every running service in that user's group is stopped first, dependents before
+  what they need, and started again in the opposite order when the recovery shell exits.
 - **Verified boot (edge mode)** — TPM detection and PCR read, plus dm-verity
   **integrity verification** against an operator-pinned root hash via
   `veritysetup verify`, which walks the hash tree in pure userspace and so needs
@@ -150,7 +158,7 @@ is never linked into PID 1.
   Parameters are validated at config-load time and out-of-range values are
   **rejected, never clamped** — clamping a verification parameter derives a
   different tag and would lock the board out permanently. The pre-1.5.9 unsalted
-  64-hex SHA-256 digest still verifies for one release; the two formats are
+  64-hex SHA-256 digest still verifies, with a warning at boot; the two formats are
   provably disjoint, so a new record can never be downgraded onto the old path.
 - **Audit logging** — a SHA-256 hash-linked chain via libro, maintained by
   argonaut. Note it is **in-memory only**: kybernet makes no direct `audit_*`
@@ -161,7 +169,7 @@ is never linked into PID 1.
 - **Data-driven mount table** — not hardcoded per-mount calls
 - **sd_notify compatible** — READY, STOPPING, WATCHDOG, STATUS, RELOADING messages via epoll
 - **String builder** for path construction and logging
-- **1096 tests** (1091 on aarch64 — the seccomp allowlist is arch-specific), 56 benchmarks
+- **1123 tests** (1118 on aarch64 — the seccomp allowlist is arch-specific), 56 benchmarks
 
 ## Dependencies
 
@@ -169,10 +177,10 @@ Resolved via `cyrius.cyml` (locked in `cyrius.lock`):
 
 | Dep | Version | What |
 |-----|---------|------|
-| sigil | 3.13.15 | TPM / crypto trust surface + Argon2id (thin sub-bundles only) |
-| agnostik | 2.0.0 | Shared AGNOS types (security, agent, error) |
-| libro | 2.11.3 | Cryptographic audit chain |
-| argonaut | 1.18.0 | Service lifecycle, boot stages, health, audit, pre-exec + extra-env hooks |
+| sigil | 3.14.8 | TPM / crypto trust surface + Argon2id (thin sub-bundles only) |
+| agnostik | 2.0.1 | Shared AGNOS types (security, agent, error) |
+| libro | 2.15.0 | Cryptographic audit chain |
+| argonaut | 1.21.0 | Service lifecycle, boot stages, health, audit, pre-exec + extra-env hooks |
 
 `patra` and `sakshi` are **not** declared as git deps — cyrius 6.5.20+ ships
 them in the stdlib snapshot, and a git pin would silently downgrade the
@@ -200,43 +208,45 @@ boot. With the working lane moved onto the caller's arena it costs +25 KB.
 ## Testing
 
 ```sh
-cyrius test src/test.cyr            # 1096 assertions (1091 on aarch64)
+cyrius test src/test.cyr            # 1123 assertions (1118 on aarch64)
 bash scripts/bench-history.sh       # 56 benchmarks, load-tolerant regression gate
 bash qemu/boot-test.sh              # PID-1 boot harness, x86_64 (needs KVM)
 bash qemu/boot-test-aarch64.sh      # PID-1 boot harness, aarch64 (TCG, no KVM)
 ```
 
 The QEMU harness is the gate that matters: it boots kybernet as real PID 1 and
-asserts 200 properties across seven passes — the boot sequence, the reactor
+asserts 257 properties across nine passes — the boot sequence, the reactor
 (that it sleeps rather than spins, and that a SIGHUP spends no arena), dm-verity
 verification against a real image pair on virtio disks, the emergency-auth prompt
 with a password fed over the serial line, the start timeout killing a oneshot
-that overruns it, and a TPM board. That board boots on swtpm, a real TPM 2.0. It
+that overruns it, a minimal board whose console shell must read a typed line as uid 1000,
+the same board without daimon, where that shell must not read what is typed at the emergency
+prompt or the recovery shell, and a TPM board. That last one boots on swtpm, a real TPM 2.0. It
 attests PCR 7, opens and mounts its verified root read-only, and unlocks a LUKS2
 volume whose token is sealed to PCR 7 + 15. From inside, after the cap, a second
 unseal must fail. A swapped root that is valid against its own hash must get no key.
-A corrupted root must read EIO from the bad block and still read the good one. Pass 4 runs against **both** credential formats: the
-deprecated unsalted SHA-256 digest, and an Argon2id `v1` record. It also boots a
+A corrupted root must read EIO from the bad block and still read the good one. The
+emergency-auth pass runs against **both** credential formats: the deprecated unsalted SHA-256 digest, and an Argon2id `v1` record. It also boots a
 group-readable `emergency.cred` with the right record in `config.json` as well,
 and asserts that the correct password does **not** get in: a refused credential
 file leaves no credential, and the config key is never its fallback. After a
 correct password, the shell kybernet execs is a probe that reports its own
 descriptors, signal mask and environment, and the gate checks each one.
 
-The aarch64 harness asserts 258 properties and exists because **a cross-build
+The aarch64 harness asserts 316 properties and exists because **a cross-build
 exiting 0 is not evidence**. It boots `kybernet-aarch64` as PID 1 under TCG —
 an x86 host cannot accelerate aarch64 — against a pinned, sha256-checked kernel.
 Besides the boot sequence, cgroup controllers, a real reactor iteration and a
-clean power down, it runs 32 services built only from this repo's Cyrius fixtures,
+clean power down, it runs 39 services built only from this repo's Cyrius fixtures,
 and asserts on aarch64 what the x86 harness asserts about services: cgroup
 placement and limits, dropped and kept capabilities, the uid drop, seccomp
 `basic` with its control arm, Landlock, prerequisite blocking, restart backoff,
 the health check and watchdog, orphan reaping and sd_notify. It boots with no
 entropy seed (`dtb-randomness=off`), the way a board without a hardware RNG does,
-and checks that the boot really was starved. Its budget is kybernet's own
-serial-timestamp span, never wall time, because under emulation wall time
-measures the emulator. It also runs the x86 harness's other three passes: edge,
-emergency-auth and quiet. There is no aarch64 veritysetup to put in the image, so a
+and checks that the boot really was starved and that nothing waited for the pool. Its
+budget is kybernet's own serial-timestamp span, never wall time, because under
+emulation wall time measures the emulator. It also runs the x86 harness's edge,
+emergency-auth, quiet, minimal-board and console-session passes. There is no aarch64 veritysetup to put in the image, so a
 Cyrius stand-in verifies it, and before any edge boot the stand-in must agree with the
 host's real veritysetup, exit code for exit code, on five cases. The pinned kernel has
 no virtio-blk, so a pre-init copies the image into a RAM disk before kybernet starts.
@@ -270,7 +280,7 @@ operator tool, and CI still exercises its parameter validation.
   `qemu/boot-test-aarch64.sh` boots aarch64 under TCG, each as real PID 1. Until
   1.6.19 the aarch64 artifact shipped on a cross-build exiting 0 — and could not
   boot at all, for ten releases, because of an upstream syscall mis-emission.
-- Cyrius 6.7.18 (`~/.cyrius/bin/cyrius`)
+- Cyrius 6.7.24 (`~/.cyrius/bin/cyrius`)
 - No C, no Rust, no libc
 - Edge boards only, on the board itself: `veritysetup` to verify the root, and for
   `root_mount` a kernel with dm-verity built in or loaded before kybernet starts

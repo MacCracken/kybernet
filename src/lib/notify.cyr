@@ -157,9 +157,12 @@ fn notify_socket_create() {
 #
 # A fixed-size declaration is static storage in cyrius, so these cannot fail
 # and cannot be 0. The failure mode is designed out rather than handled.
-var _nrecv_buf[1024];      # 1024 BYTES == NOTIFY_BUF_CAP (rule 2)
-var _nstat_buf[256];       # 256 BYTES == NOTIFY_STATUS_CAP
-var _ncred[24];            # 24 BYTES: struct ucred { pid@0, uid@8, gid@16 }
+#
+# Typed since 1.13.0, so each has the size it says. An untyped global `[N]` is N
+# SLOTS (standing rule 2), and these held eight times what they used.
+var _nrecv_buf: u8[NOTIFY_BUF_CAP];
+var _nstat_buf: u8[NOTIFY_STATUS_CAP];
+var _ncred: i64[3];    # struct ucred, widened: { pid@0, uid@8, gid@16 }
 
 fn _notify_buf() { return &_nrecv_buf; }
 
