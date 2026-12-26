@@ -303,7 +303,28 @@ jobs:
           # different runner, so name them here rather than inherit them by luck.
           sudo apt-get install -y --no-install-recommends qemu-system-arm cpio cryptsetup-bin \
             swtpm swtpm-tools tpm2-tools systemd-cryptsetup e2fsprogs kmod python3
-          bash qemu/boot-test-aarch64.sh
+          # A step's log needs a login to read, and an annotation does not (1.13.0). So
+          # when the gate fails, its FAIL and ERROR lines are printed as annotations too.
+          # ⚠ GitHub keeps the first ten of a step and drops the rest. So a boot that did
+          # not end comes first, and when more than ten lines failed, one annotation holds
+          # several (%0A is a line break in it). The step keeps the gate's exit status.
+          set -o pipefail
+          rc=0
+          bash qemu/boot-test-aarch64.sh 2>&1 | tee "$RUNNER_TEMP/a64-gate.log" || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            grep -aE '^ *(FAIL|ERROR):' "$RUNNER_TEMP/a64-gate.log" | tr -d '\r' \
+              | sed -e 's/%/%25/g' -e 's/^ *//' \
+              | awk '/the boot did not end within/ { line[n++] = $0; next }
+                  { rest[m++] = $0 }
+                  END {
+                    for (i = 0; i < m; i++) line[n++] = rest[i]
+                    each = int((n + 9) / 10)
+                    for (i = 0; i < n; i++)
+                      printf "%s%s", i % each ? "%0A" : (i ? "\n" : "") "::error::", line[i]
+                    if (n) print ""
+                  }' || true
+          fi
+          exit "$rc"
 
       - name: Test
         # ⚠ THE COUNT IS ASSERTED, NOT JUST "0 failed". A suite that silently
@@ -530,10 +551,12 @@ jobs:
   qemu-harness:
     name: QEMU PID-1 harness (best-effort)
     runs-on: ubuntu-latest
-    # KVM is mandatory, not optional: the harness holds kybernet to a boot
-    # budget in milliseconds, which under QEMU's software engine would measure
-    # the emulator. (Until 1.13.0 the board could not run there at all: sakshi
-    # ended PID 1 on a CPU without an invariant TSC.) GitHub-hosted Linux
+    # KVM is mandatory, not optional: this is where kybernet boots on a real CPU,
+    # and QEMU's software engine is several times slower, so the boots would run
+    # into their time limits. (Until 1.13.0 the board could not run there at all:
+    # sakshi ended PID 1 on a CPU without an invariant TSC.) Only the boot that is
+    # timed runs on that engine, with a clock that counts instructions, so that the
+    # budget does not measure the runner. GitHub-hosted Linux
     # runners DO expose /dev/kvm (Azure
     # nested virt) but leave it root-only; this job installs qemu, opens
     # /dev/kvm perms (the same udev rule the android-emulator-runner action
@@ -643,10 +666,9 @@ jobs:
         # because the gate measured WALL time, which on the runner is ~82%
         # kernel boot — so the override was compensating for the metric being
         # wrong rather than for kybernet being slow. 1.6.1 changed the gate to
-        # kybernet's own span (`kybernet: starting` -> `kybernet: shutdown`),
-        # measured at 480-534 ms on Ubuntu 26.04's azure kernel at 1.8.0, and the
-        # script's 1200 ms default carries 2.2x headroom. Setting 8000 here would
-        # just re-blind the gate.
+        # kybernet's own span, and since 1.13.0 its clock counts the guest's
+        # instructions, so how busy the runner is does not move it. Setting 8000
+        # here would just re-blind the gate.
         #
         # WALL_CEILING_MS keeps a loose liveness bound on the whole VM; the
         # script's 20000 default is fine under nested virt and the 60s qemu

@@ -13,8 +13,13 @@ boot gates boot that board now and type into its shell. Because the grant puts a
 terminal, kybernet stops a console session before the emergency shell, prompt or not, and starts it again
 after (standing rule 53). cyrius 6.7.18 → 6.7.24 with libro 2.15.0, sigil 3.14.8 and agnostik 2.0.1:
 PID 1 no longer waits for entropy, boots on a CPU without an invariant TSC, and the x86_64 binary is
-561,632 B, from 1,143,360. bayan 1.11.7 refuses more in a config.json. Suite 1123 / 1118. Harness 257,
-aarch64 boot gate 316.
+565,816 B, from 1,143,360. bayan 1.11.7 refuses more in a config.json. The emergency prompt shows once
+the password can be typed: with echo turned off after it, a line typed at once was thrown away. It waits
+until every session process that was killed is gone, because until then one can still take a line. Both
+boot gates type the moment a prompt shows, and name a boot that runs into its ceiling (`qemu/console.sh`).
+Both boot budgets count the guest's instructions, so a busy host does not fail them: 3,300 ms on aarch64
+(1,785 to 1,899 over 80 images), and 950 ms on x86_64 (549 to 630 over 36), whose timed boot is one of
+its own. Suite 1138 / 1133. Harness 263, aarch64 boot gate 320.
 
 **1.12.0**: non-root default services. argonaut 1.20.0 gives a service definition a uid, gid,
 supplementary groups and cgroup delegation, and its four AGNOS defaults use them: daimon 900:900
@@ -371,13 +376,13 @@ both 1.16.6 at 6.7.18, and the warning still fires.
 
 | Arch | Bytes | `e_machine` |
 |---|---|---|
-| x86_64 (`CYRIUS_DCE=1`) | 561,632 | `0x3e` |
-| aarch64 (`CYRIUS_DCE=1`) | 1,737,168 | `0xb7` |
+| x86_64 (`CYRIUS_DCE=1`) | 565,816 | `0x3e` |
+| aarch64 (`CYRIUS_DCE=1`) | 1,737,256 | `0xb7` |
 | agnos-init x86_64 (`CYRIUS_DCE=1`) | 71,672 | `0x3e` |
 | agnos-init aarch64 (`CYRIUS_DCE=1`) | 1,640,432 | `0xb7` |
 
-1.12.0 was 1,143,360 / 2,736,272 / 570,288 / 2,593,408 B. On x86_64 kybernet's data segment is 32,824 B
-in the file, from 508,128, most of which was Unicode tables nothing read, and its code 528,136 B, from
+1.12.0 was 1,143,360 / 2,736,272 / 570,288 / 2,593,408 B. On x86_64 kybernet's data segment is 32,912 B
+in the file, from 508,128, most of which was Unicode tables nothing read, and its code 529,160 B, from
 633,600. The sibling-free reproduction gives the same four binaries and the same lock.
 
 ⚠ Binary layout is a benchmark input. `strlen(52 chars)` moved +42% at the 1.8.0 bump and −37% at
@@ -391,16 +396,16 @@ the build; that is standing rule 32.
 
 | Gate | Count | Enforcement |
 |---|---|---|
-| `cyrius test src/test.cyr` | **1123** assertions | floor read from CLAUDE.md; a shrinking suite fails |
-| `bash scripts/aarch64-exec-gate.sh` | **1118** assertions + 5 syscall probes | executes aarch64 under `qemu-user`; its own declared floor |
-| `bash qemu/boot-test-aarch64.sh` | **316** properties, 9 passes, 39 services, the TPM board's five boots | boots `kybernet-aarch64` as PID 1 (TCG), entropy-starved; needs host `veritysetup`, and swtpm for pass 7 |
-| `bash qemu/boot-test.sh` | **257** properties, 9 passes, the TPM board's five boots among them | `HARNESS_STRICT=1` in CI makes a skip a failure, a missing swtpm included |
+| `cyrius test src/test.cyr` | **1138** assertions | floor read from CLAUDE.md; a shrinking suite fails |
+| `bash scripts/aarch64-exec-gate.sh` | **1133** assertions + 5 syscall probes | executes aarch64 under `qemu-user`; its own declared floor |
+| `bash qemu/boot-test-aarch64.sh` | **320** properties, 9 passes, 39 services, the TPM board's five boots | boots `kybernet-aarch64` as PID 1 (TCG), entropy-starved; needs host `veritysetup`, and swtpm for pass 7 |
+| `bash qemu/boot-test.sh` | **263** properties, 9 passes, the TPM board's five boots among them | `HARNESS_STRICT=1` in CI makes a skip a failure, a missing swtpm included |
 | `bash scripts/verify-lock.sh` | 2 halves, 5 commit pins | the committed lock (HEAD's, not the working tree's) vs a fresh resolve |
 | `bash scripts/bench-history.sh` | **56** benchmarks (1 reported-not-gated) | ≥15% flag against history, decided by a same-machine A/B against the previous tag; `LAYOUT_SENSITIVE` names the one exempt benchmark, `is_mounted` |
 | `cyrius lint` | 0 warnings, **0 untracked deferrals** | HARD GATE, both halves |
 | `cyrius fmt --check` | clean | non-mutating; never `diff <(cyrius fmt …)` |
 
-⚠ **1123 and 1118 are both correct, and neither floor gates the other.** Six assertions are
+⚠ **1138 and 1133 are both correct, and neither floor gates the other.** Six assertions are
 x86-only (`BS_OPEN`/`BS_STAT`/`BS_LSTAT`/`BS_PIPE`/`BS_POLL`/`BS_NANOSLEEP`) and one is
 aarch64-only (`BS_PPOLL`). Both floors are declared in CLAUDE.md and must be bumped
 together. **Do not pad the short arch to equalise them.**
@@ -436,8 +441,9 @@ stricter bar on the next sweep.**
 
 ## In flight
 
-1.13.0 is cut in the working tree, not yet committed or tagged. Every dep it pins is tagged and on the
-remote. `scripts/verify-lock.sh` reads the committed lock, so it stays red until the commit.
+Nothing beyond 1.13.0. Its tag was first set on 30da5a513, where the release run stopped in the aarch64
+boot gate, so that commit was never published. The number stays, and the tag moves to the commit with the
+repair. Every dep it pins is tagged and on the remote.
 
 ## Next
 

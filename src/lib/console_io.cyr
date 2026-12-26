@@ -7,9 +7,10 @@
 # of failing if reload_config regresses.
 #
 # The genuinely I/O-bound parts of main (the boot sequence, the reactor,
-# drop_to_emergency) stay harness-only; that is the right split. These two are
+# drop_to_emergency) stay harness-only; that is the right split. The first two are
 # pure enough to test directly, and one of them carries a bound that a 1.6.0
-# defect turned out to depend on — `_read_line_fd`'s overflow answer.
+# defect turned out to depend on — `_read_line_fd`'s overflow answer. The password
+# prompt joined them in 1.13.0: a pseudo-terminal stands in for the console.
 
 # Small decimal formatter for log lines: every cstr logging path here calls strlen,
 # and fmt_int_buf terminates what it writes.
@@ -71,4 +72,45 @@ fn _read_line_fd(fd, buf, cap, deadline_ms) {
     if (used <= 0) { return 0 - 1; }
     store8(buf + used, 0);
     return used;
+}
+
+# Prompt for the emergency password on a REAL console and return its length, or what
+# _read_line_fd answers when there is none. `fd` must be an interactive descriptor from
+# console_open_rw().
+#
+# ⚠ THE PROMPT COMES LAST: WHEN IT SHOWS, THE LINE IS SAFE TO TYPE. Turning echo off
+# flushes what the terminal has already received (termios_echo_off says why). Until
+# 1.13.0 the prompt was written first, so a line typed at it before the flush was echoed
+# in clear and then thrown away. kybernet went on waiting for it, and halted 120 s later
+# with a failed authentication. A person rarely types that fast, but anything that reads
+# the prompt and answers it can, and so can anyone when PID 1 is held up between the two.
+#
+# Echo suppression is best-effort and deliberately non-fatal: refusing to accept a
+# password because the terminal could not be reconfigured would be a self-inflicted
+# lockout on the one path an operator reaches when the machine is already broken. It is
+# logged instead, before the prompt, so an operator knows the password will be visible.
+fn _prompt_password(fd, buf, cap, deadline_ms) {
+    var saved = alloc(TERMIOS_SIZE);
+    var quiet = termios_echo_off(fd, saved);
+    if (quiet == 0) {
+        klog("emergency shell: could not disable echo - password will be VISIBLE");
+    }
+
+    # Before O_NONBLOCK, which would let a full or stopped terminal drop the prompt.
+    sys_write(fd, "Password: ", 10);
+
+    # The deadline in _read_line_fd is only real if the descriptor is
+    # non-blocking — a canonical-mode tty otherwise parks the first read until
+    # a line arrives and the loop never re-tests the clock. Cleared again
+    # below, on every path, because this same fd becomes the shell's stdin.
+    var nb = console_set_nonblock(fd, 1);
+
+    var plen = _read_line_fd(fd, buf, cap, deadline_ms);
+    if (nb == 1) { console_set_nonblock(fd, 0); }
+
+    # Restore on EVERY path — success, wrong password, empty, timeout. Echo
+    # left off would hand the operator a shell that shows nothing they type.
+    if (quiet == 1) { termios_restore(fd, saved); }
+    sys_write(fd, "\n", 1);
+    return plen;
 }

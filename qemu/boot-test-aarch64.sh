@@ -69,8 +69,9 @@
 # ⚠ TCG, NOT KVM. An x86_64 host cannot accelerate aarch64, so this runs
 # emulated and wall time is meaningless as a budget (standing rule 37 —
 # "a gate must measure the code, not the machine it runs on"). The budget is
-# KYB_MS, the span between kybernet's own first and last serial lines; wall time
-# survives only as a loose liveness ceiling.
+# KYB_MS, the span between kybernet's own first and last serial lines, in a guest
+# whose clock counts instructions (ICOUNT); wall time survives only as a loose
+# liveness ceiling.
 
 set -euo pipefail
 
@@ -79,6 +80,7 @@ PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 BIN="${PROJECT_DIR}/build/kybernet-aarch64"
 CACHE="${SCRIPT_DIR}/.cache"
 KERNEL="${CACHE}/vmlinuz-aarch64"
+. "${SCRIPT_DIR}/console.sh"
 
 # ⚠ PINNED AND CHECKSUMMED. Standing rule 33: a gate's inputs come from the repo
 # or from something CI installs — never from an unchecked host capability. An
@@ -109,7 +111,19 @@ esac
 # Wall-clock liveness ceiling only — NOT the performance budget. See KYB_BUDGET_MS.
 TIMEOUT_S="${A64_TIMEOUT_S:-240}"
 # The real budget: kybernet's own span, in ms, from its first to last serial line.
-KYB_BUDGET_MS="${A64_KYB_BUDGET_MS:-4000}"
+# ⚠ 3300, NOT THE 4000 OF THE CLOCK IT HAD UNTIL 1.13.0. The one below reads less, and a
+# budget that stayed would have been a weaker one: a boot slowed by 1.7 s reads 3478 to
+# 3554 ms on it. On an idle host the old clock put that boot at the edge of 4000.
+KYB_BUDGET_MS="${A64_KYB_BUDGET_MS:-3300}"
+# ⚠ THE BUDGET'S CLOCK COUNTS THE GUEST'S INSTRUCTIONS, NOT THE HOST'S TIME (1.13.0). An
+# emulated guest's own clock is still the host's: one binary read 2515 ms on an idle host
+# and 5603 ms on one with 40% of a CPU to give, and failed a budget it was not near. With
+# -icount the boot that is timed gets 8 ns of guest time per instruction, and a sleep is
+# skipped over, so the host is not in the span: one image gives one span on one QEMU, busy
+# host or not. This gate archives its image anew on every run, and that moves the span:
+# 1785 to 1899 ms over 80 images, half of them on QEMU 10.2 and half on 11.1. Only that
+# boot runs this way.
+ICOUNT="shift=3,sleep=off"
 
 fail=0
 
@@ -183,13 +197,20 @@ fi
 
 # --- the kernel: pinned, checksummed, cached ---------------------------------
 mkdir -p "$CACHE"
+# Fetch $1 into $2. ⚠ A TRANSFER HAS AN END (1.13.0). curl waits for ever on a server that
+# has accepted the connection and sends nothing, and no boot's ceiling covers a download.
+# A connection gets 20 s, a transfer that moves under 1 KB/s for 30 s is given up, and
+# both are retried like an HTTP 503, at most 8 times.
+_fetch() {
+    curl -sSf -L --retry 8 --connect-timeout 20 --speed-limit 1024 --speed-time 30 -o "$2" "$1"
+}
 _kernel_ok() {
     [ -f "$KERNEL" ] || return 1
     [ "$(sha256sum "$KERNEL" | cut -d' ' -f1)" = "$KERNEL_SHA256" ]
 }
 if ! _kernel_ok; then
     echo "fetching pinned aarch64 kernel ..."
-    if ! curl -sSf -L -o "$KERNEL.tmp" "$KERNEL_URL"; then
+    if ! _fetch "$KERNEL_URL" "$KERNEL.tmp"; then
         rm -f "$KERNEL.tmp"
         if [ "${ALLOW_A64_BOOT_SKIP:-0}" = "1" ]; then
             echo "SKIP: could not fetch the aarch64 kernel (ALLOW_A64_BOOT_SKIP=1)."
@@ -577,7 +598,7 @@ $2
     { "name": "kyb-rootlive", "binary": "/usr/bin/kyb-svc-fixture", "args": ["sleep", "600"],
       "type": "simple", "restart": "never" },
     { "name": "kyb-watch", "binary": "/usr/bin/kyb-svc-fixture",
-      "args": ["conwait", "4", "agnoshi", "kyb-once", "kyb-short"],
+      "args": ["conwait", "4", "kyb-once", "agnoshi", "kyb-short"],
       "type": "oneshot", "restart": "never",
       "depends_on": ["kyb-con-a", "kyb-once", "kyb-short", "kyb-rootlive"] }
   ]
@@ -783,88 +804,49 @@ _check_qemu_env() {
     fi
 }
 
-# One non-interactive boot. $1 = initramfs, $2 = kernel command line, $3 = output file
+# One non-interactive boot. $1 = initramfs, $2 = kernel command line, $3 = output file,
+# $4 = its name, and any further QEMU arguments.
 _boot_img() {
+    local rc=0
     timeout "$TIMEOUT_S" qemu-system-aarch64 \
         -M virt,dtb-randomness=off -cpu cortex-a57 -m 512M -smp 1 \
-        -nic none \
+        -nic none "${@:5}" \
         -kernel "$KERNEL" -initrd "$1" \
         -append "$2" \
-        -nographic -no-reboot -serial mon:stdio > "$3" 2>&1 || true
+        -nographic -no-reboot -serial mon:stdio > "$3" 2>&1 || rc=$?
+    boot_ended "$rc" "$4" "$TIMEOUT_S" "$3" || fail=1
     _check_qemu_env "$3"
 }
 
-# $1 = harness mode, $2 = output file
+# $1 = harness mode, $2 = output file, $3 = its name, and any further QEMU arguments
 _boot() {
-    _boot_img "$CPIO" "console=ttyAMA0 kybernet.harness=$1 panic=1" "$2"
+    _boot_img "$CPIO" "console=ttyAMA0 kybernet.harness=$1 panic=1" "$2" "$3" "${@:4}"
 }
 
-# Ceilings for the interactive boots, not budgets: each loop below ends as soon as
-# the thing it waits for happens.
-PROMPT_WAIT_S="${A64_PROMPT_WAIT_S:-120}"
-AUTH_TIMEOUT_S="${A64_AUTH_TIMEOUT_S:-180}"
-# How long a rejected boot must stay up, after its verdict, to count as halted.
-HALT_OBSERVE_S="${A64_HALT_OBSERVE_S:-5}"
-
-# One emergency-auth boot, typing on the serial console the way an operator would.
-# $1 = initramfs, $2 = password ("" types nothing), $3 = output file.
-#
-# ⚠ DRIVEN BY THE PROMPT, NOT BY A CLOCK. The x86 pass types after a fixed 8 s,
-# which is safe under KVM. Under TCG the prompt's arrival varies with the host, so
-# this waits until `Password: ` is in the log and types 2 s later. kybernet writes
-# the prompt and then turns echo off, and the 2 s cover that step: typing before
-# echo is off would print the password, and the gate would fail correct code.
-#
-# Sets AUTH_PROMPT_SEEN (a prompt appeared) and AUTH_HALTED (the VM was still up
-# HALT_OBSERVE_S seconds after an AUTHENTICATION FAILED verdict, i.e. it halted
-# rather than rebooting or powering off).
-_auth_boot() {
-    local fifo="${3}.fifo"
-    local qpid t verdict_t
-    rm -f "$fifo" "$3"
-    mkfifo "$fifo"
-    timeout "$AUTH_TIMEOUT_S" qemu-system-aarch64 \
+# A boot whose console is typed on (console.sh). $1 = initramfs, $2 = kernel command line,
+# $3 = output file, $4 = its name, $5 = its ceiling in seconds, then STRING LINE pairs.
+_typed_boot() {
+    local img="$1" append="$2" log="$3" label="$4" ceiling="$5"
+    shift 5
+    console_boot "$label" "$log" "$ceiling" "$@" -- qemu-system-aarch64 \
         -M virt,dtb-randomness=off -cpu cortex-a57 -m 512M -smp 1 \
         -nic none \
-        -kernel "$KERNEL" -initrd "$1" \
-        -append "console=ttyAMA0 rdinit=/kyb-preinit kybernet.harness=1 panic=1" \
-        -nographic -no-reboot -monitor none -serial stdio < "$fifo" > "$3" 2>&1 &
-    qpid=$!
-    # Holding the write end open is what keeps QEMU's stdin from reaching EOF.
-    exec 7> "$fifo"
-    AUTH_PROMPT_SEEN=0
-    AUTH_HALTED=0
-    t=0
-    while [ "$t" -lt "$PROMPT_WAIT_S" ] && kill -0 "$qpid" 2> /dev/null; do
-        if grep -aqF 'Password: ' "$3"; then
-            AUTH_PROMPT_SEEN=1
-            break
-        fi
-        sleep 1
-        t=$((t + 1))
-    done
-    if [ "$AUTH_PROMPT_SEEN" = "1" ] && [ -n "$2" ]; then
-        sleep 2
-        printf '%s\n' "$2" >&7
-    fi
-    verdict_t=-1
-    t=0
-    while [ "$t" -lt "$AUTH_TIMEOUT_S" ] && kill -0 "$qpid" 2> /dev/null; do
-        if [ "$verdict_t" -lt 0 ] && grep -aqF 'AUTHENTICATION FAILED' "$3"; then
-            verdict_t=$t
-        fi
-        if [ "$verdict_t" -ge 0 ] && [ $((t - verdict_t)) -ge "$HALT_OBSERVE_S" ]; then
-            AUTH_HALTED=1
-            break
-        fi
-        sleep 1
-        t=$((t + 1))
-    done
-    exec 7>&-
-    kill "$qpid" 2> /dev/null || true
-    wait "$qpid" 2> /dev/null || true
-    rm -f "$fifo"
-    _check_qemu_env "$3"
+        -kernel "$KERNEL" -initrd "$img" \
+        -append "$append" \
+        -nographic -no-reboot -monitor none -serial stdio || fail=1
+    _check_qemu_env "$log"
+}
+
+# The interactive boots' ceiling, not a budget: a boot ends when the guest does.
+AUTH_TIMEOUT_S="${A64_AUTH_TIMEOUT_S:-180}"
+
+# One emergency-auth boot, typing on the serial console the way an operator would.
+# $1 = initramfs, $2 = password, $3 = output file, $4 = its name. A rejection halts the
+# board, so the boot is watched for that and then stopped.
+_auth_boot() {
+    CONSOLE_HALT_ON='AUTHENTICATION FAILED' \
+        _typed_boot "$1" "console=ttyAMA0 rdinit=/kyb-preinit kybernet.harness=1 panic=1" \
+        "$3" "$4" "$AUTH_TIMEOUT_S" 'Password: ' "$2"
 }
 
 _has() { grep -aqF "$1" "$2"; }
@@ -910,7 +892,7 @@ _prop_absent() {
 
 echo "=== pass 1: aarch64 boot to shutdown (kybernet.harness=1) ==="
 OUT1="${CACHE}/a64-boot.log"
-_boot 1 "$OUT1"
+_boot 1 "$OUT1" "boot to shutdown" -icount "$ICOUNT"
 
 # ⚠ PHASE 4 IS THE CRITICAL-1 SENTINEL — see the header. Listed first because
 # it is the one marker whose absence has a known, specific, catastrophic cause.
@@ -1158,11 +1140,11 @@ LAST="$(grep -aoE '^\[ *[0-9]+\.[0-9]+\]' "$OUT1" | tail -1 | tr -d '[] ' || tru
 if [ -n "$FIRST" ] && [ -n "$LAST" ]; then
     KYB_MS="$(awk -v a="$FIRST" -v b="$LAST" 'BEGIN{printf "%d", (b-a)*1000}')"
     if [ "$KYB_MS" -le "$KYB_BUDGET_MS" ]; then
-        echo "  OK: kybernet span ${KYB_MS}ms (budget ${KYB_BUDGET_MS}ms, TCG-emulated)"
+        echo "  OK: kybernet span ${KYB_MS}ms (budget ${KYB_BUDGET_MS}ms, counted in instructions)"
     else
         echo "  FAIL: kybernet span ${KYB_MS}ms exceeds ${KYB_BUDGET_MS}ms"
-        echo "        ⚠ suspect the metric before the code (rule 37) — but this"
-        echo "        one is already kybernet's own span, not wall time."
+        echo "        ⚠ this is guest time counted in instructions (ICOUNT), so a busy host"
+        echo "        does not explain it: kybernet, or a service it waits for, does more."
         fail=1
     fi
 else
@@ -1177,7 +1159,7 @@ fi
 echo
 echo "=== pass 2: aarch64 reactor (kybernet.harness=loop) ==="
 OUT2="${CACHE}/a64-loop.log"
-_boot loop "$OUT2"
+_boot loop "$OUT2" "reactor"
 
 if _has "phase 9: ready - entering event loop" "$OUT2"; then
     echo "  OK: the reactor started on aarch64"
@@ -1378,10 +1360,10 @@ elif [ "$XCHECK_OK" != "1" ]; then
     fail=1
 else
     EDGE_APPEND="console=ttyAMA0 rdinit=/kyb-preinit kybernet.harness=1 panic=1"
-    _boot_img "$EDGE_WORK/edge-good.cpio.gz" "$EDGE_APPEND" "$OUT3_GOOD"
-    _boot_img "$EDGE_WORK/edge-corrupt.cpio.gz" "$EDGE_APPEND" "$OUT3_BAD"
-    _boot_img "$EDGE_WORK/edge-corrupt.cpio.gz" "$EDGE_APPEND kybernet.edge=permissive" "$OUT3_PERM"
-    _boot_img "$EDGE_WORK/edge-corrupt.cpio.gz" "$EDGE_APPEND kybernet.edge=off" "$OUT3_OFF"
+    _boot_img "$EDGE_WORK/edge-good.cpio.gz" "$EDGE_APPEND" "$OUT3_GOOD" "edge intact"
+    _boot_img "$EDGE_WORK/edge-corrupt.cpio.gz" "$EDGE_APPEND" "$OUT3_BAD" "edge corrupt"
+    _boot_img "$EDGE_WORK/edge-corrupt.cpio.gz" "$EDGE_APPEND kybernet.edge=permissive" "$OUT3_PERM" "edge permissive"
+    _boot_img "$EDGE_WORK/edge-corrupt.cpio.gz" "$EDGE_APPEND kybernet.edge=off" "$OUT3_OFF" "edge off"
 
     # ⚠ THE BOARD MUST HAVE BEEN PREPARED. An empty RAM disk fails verification, so
     # without this every refusal below could pass for the wrong reason.
@@ -1480,7 +1462,7 @@ else
         local ok="${CACHE}/a64-$1-correct.log"
         local bad="${CACHE}/a64-$1-wrong.log"
 
-        _auth_boot "$EDGE_WORK/$1.cpio.gz" "hunter2" "$ok"
+        _auth_boot "$EDGE_WORK/$1.cpio.gz" "hunter2" "$ok" "$2, correct password"
         _assert_no_panic "$ok" "$2 correct password"
         _prop "[$2] the pre-init loaded the board" 'PREINIT-OK' "$ok" 'PREINIT'
         if grep -aqF 'emergency shell: authenticated' "$ok"; then
@@ -1488,11 +1470,11 @@ else
         else
             # A prompt with no verdict is the 1.5.4-1.5.7 brick (rule 20). No prompt at
             # all is a boot that died before phase 6c, which is a different defect.
-            if [ "$AUTH_PROMPT_SEEN" = "1" ]; then
+            if [ "$CONSOLE_SEEN" = "1" ]; then
                 echo "  FAIL: [$2] the prompt appeared, but the correct password did not authenticate"
                 echo "        (the 1.5.4-1.5.7 brick shape, see CLAUDE.md rule 20)"
             else
-                echo "  FAIL: [$2] the password prompt never appeared within ${PROMPT_WAIT_S}s"
+                echo "  FAIL: [$2] the password prompt never appeared"
                 echo "        (NOT the brick: the boot did not reach phase 6c's prompt)"
             fi
             grep -aiE 'password|authent|credential|edge' "$ok" | head -4 | sed 's/^/        /' || true
@@ -1521,17 +1503,16 @@ else
             'phase 8: services started' "$ok"
         _prop "[$2] the refused board powered itself off" 'reboot: Power down' "$ok"
 
-        _auth_boot "$EDGE_WORK/$1.cpio.gz" "wrongpass" "$bad"
+        _auth_boot "$EDGE_WORK/$1.cpio.gz" "wrongpass" "$bad" "$2, wrong password"
         _assert_no_panic "$bad" "$2 wrong password"
         _prop "[$2] a wrong password is rejected" 'AUTHENTICATION FAILED' "$bad" 'password|authent'
         _prop_absent "[$2] the wrong password did not echo" 'wrongpass' "$bad"
         _prop_absent "[$2] no shell after a rejection" 'ST\[emergency-shell\]' "$bad"
-        # ⚠ HALTED, ASSERTED POSITIVELY. The x86 pass can only check that no
-        # "rebooting" line appeared. Here the VM must still be running
-        # HALT_OBSERVE_S seconds after the verdict: with -no-reboot, a reboot or a
+        # ⚠ HALTED, ASSERTED POSITIVELY, as on x86. The VM must still be running
+        # CONSOLE_HALT_S seconds after the verdict: with -no-reboot, a reboot or a
         # power-off ends the VM, so a live VM is a halted board.
-        if [ "$AUTH_HALTED" = "1" ]; then
-            echo "  OK: [$2] the rejection halts: the VM was still up ${HALT_OBSERVE_S}s after the verdict"
+        if [ "$CONSOLE_HALTED" = "1" ]; then
+            echo "  OK: [$2] the rejection halts: the VM was still up ${CONSOLE_HALT_S}s after the verdict"
         else
             echo "  FAIL: [$2] the VM did not stay up after the rejection. It rebooted, powered"
             echo "        off or died, and a rejection must halt (the loop 1.5.8 fixed)."
@@ -1570,7 +1551,7 @@ else
     # suppression line is required as positive evidence that phase 6c decided.
     echo "--- pass 4c: a refused emergency.cred does not fall back to the config key ---"
     OUT4C="${CACHE}/a64-auth-refused.log"
-    _auth_boot "$EDGE_WORK/auth-refused.cpio.gz" "hunter2" "$OUT4C"
+    _auth_boot "$EDGE_WORK/auth-refused.cpio.gz" "hunter2" "$OUT4C" "refused cred"
     _assert_no_panic "$OUT4C" "refused cred"
     _prop "[refused cred] the pre-init loaded the board" 'PREINIT-OK' "$OUT4C" 'PREINIT'
     _prop "[refused cred] the 0644 credential file is refused" \
@@ -1596,7 +1577,7 @@ fi
 echo
 echo "=== pass 5: aarch64 quiet boot (log_to_console=false) ==="
 OUT5="${CACHE}/a64-quiet.log"
-_boot_img "$QCPIO" "console=ttyAMA0 kybernet.harness=1 panic=1" "$OUT5"
+_boot_img "$QCPIO" "console=ttyAMA0 kybernet.harness=1 panic=1" "$OUT5" "quiet"
 _assert_no_panic "$OUT5" "quiet"
 QN="$(grep -acE '^kybernet: ' "$OUT5" || true)"
 LOUD_N="$(grep -acE '^kybernet: ' "$OUT1" || true)"
@@ -1627,7 +1608,7 @@ _prop "the quiet boot powered down under its own control" 'reboot: Power down' "
 echo
 echo "=== pass 6: aarch64 start timeout (start_timeout_ms) ==="
 OUT6="${CACHE}/a64-slow.log"
-_boot_img "$SCPIO" "console=ttyAMA0 kybernet.harness=1 panic=1" "$OUT6"
+_boot_img "$SCPIO" "console=ttyAMA0 kybernet.harness=1 panic=1" "$OUT6" "start timeout"
 _assert_no_panic "$OUT6" "start timeout"
 _prop "the key reached argonaut" 'config: oneshot and forking start timeout \(ms\): 2000' "$OUT6" 'start timeout|kyb-start'
 _prop "the control finished under the timeout" 'completed \(oneshot\): kyb-start-fast' "$OUT6" 'kyb-start'
@@ -1706,7 +1687,7 @@ _tpm_a64_inputs() {
         # hash, so it fetches only when a pin changes.
         if [ "${_tpm_fetched:-0}" = 1 ]; then sleep 1; fi
         _tpm_fetched=1
-        if ! curl -sSf -L --retry 8 -o "$f.tmp" "${base}/${path}"; then
+        if ! _fetch "${base}/${path}" "$f.tmp"; then
             rm -f "$f.tmp"
             TPM_WHY="could not fetch ${base}/${path}"
             return 2
@@ -1950,13 +1931,13 @@ if [ "$TPM_A64_RUN" = 1 ]; then
         cp "$1" "$TPM_STAGE/etc/kybernet/config.json"
         ( cd "$TPM_STAGE" && find . | cpio -o -H newc 2> /dev/null | gzip -1 ) > "${TW}/boot.cpio.gz"
     }
-    # One boot on the swtpm, through the firmware. $1 data image, $2 hash image, $3 log.
+    # One boot on the swtpm, through the firmware. $1 data image, $2 hash image, $3 log, $4 name.
     # 1 GiB, as on x86: the board unpacks to ~40 MB of glibc tools.
     _tpm_boot() {
         rm -f "${TW}/q.ctrl" "${TW}/swtpm.pid"
         swtpm socket --tpm2 --tpmstate "dir=${TW}/state" --ctrl "type=unixio,path=${TW}/q.ctrl" \
             --terminate --daemon --pid "file=${TW}/swtpm.pid" > "${TW}/swtpm.log" 2>&1 || true
-        local i=0
+        local i=0 rc=0
         while [ ! -S "${TW}/q.ctrl" ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
         if [ ! -S "${TW}/q.ctrl" ]; then
             echo "  FAIL: [env] swtpm did not start, so this boot has no TPM:"
@@ -1976,7 +1957,8 @@ if [ "$TPM_A64_RUN" = 1 ]; then
             -drive "if=none,id=d2,file=${TW}/luks.img,format=raw" -device virtio-blk-pci,drive=d2 \
             -kernel "$TPM_KERNEL" -initrd "${TW}/boot.cpio.gz" \
             -append "console=ttyAMA0 rdinit=/kyb-preinit kybernet.harness=1 panic=1" \
-            -nographic -no-reboot -serial mon:stdio < /dev/null > "$3" 2>&1 || true
+            -nographic -no-reboot -serial mon:stdio < /dev/null > "$3" 2>&1 || rc=$?
+        boot_ended "$rc" "$4" "$TPM_TIMEOUT_S" "$3" || fail=1
         if [ -f "${TW}/swtpm.pid" ]; then kill "$(cat "${TW}/swtpm.pid")" 2> /dev/null || true; fi
         _check_qemu_env "$3"
     }
@@ -2023,7 +2005,7 @@ TPMCFG
         T1="${CACHE}/a64-tpm-measure.log"
         _tpm_cfg "${TW}/c.json" "$RH" true false "" "$(_svc kyb-pcr7 "$FX" '"read", "/sys/class/tpm/tpm0/pcr-sha256/7"' '')"
         _tpm_initrd "${TW}/c.json"
-        _tpm_boot "${TPM_DISKS}/data.img" "${TPM_DISKS}/hash.img" "$T1"
+        _tpm_boot "${TPM_DISKS}/data.img" "${TPM_DISKS}/hash.img" "$T1" "tpm measure"
         _assert_no_panic "$T1" "tpm measure"
         _tpm_unpacked "tpm measure" "$T1"
         _tpm_has "tpm measure" "PREINIT-OK" "$T1"
@@ -2067,7 +2049,7 @@ TPMCFG
             SV="${SV}$(_svc kyb-cap-check "$CS" '"open", "--test-passphrase", "--type", "luks2", "--token-only", "--token-id", "0", "--tries", "1", "--", "/dev/vdc"' '')"
             _tpm_cfg "${TW}/c.json" "$RH" true true ", \"tpm_attestation\": true, \"pcr_bindings\": \"7\", \"expected_pcrs\": [\"${P7}\"], \"root_mount\": \"/verified\"" "$SV"
             _tpm_initrd "${TW}/c.json"
-            _tpm_boot "${TPM_DISKS}/data.img" "${TPM_DISKS}/hash.img" "$T2"
+            _tpm_boot "${TPM_DISKS}/data.img" "${TPM_DISKS}/hash.img" "$T2" "tpm board"
             _assert_no_panic "$T2" "tpm board"
             _tpm_unpacked "tpm board" "$T2"
             _tpm_has "tpm board" "PREINIT-OK" "$T2"
@@ -2094,7 +2076,7 @@ TPMCFG
             T3="${CACHE}/a64-tpm-swap.log"
             _tpm_cfg "${TW}/c.json" "$RH2" true true "" ""
             _tpm_initrd "${TW}/c.json"
-            _tpm_boot "${TPM_DISKS}/data2.img" "${TPM_DISKS}/hash2.img" "$T3"
+            _tpm_boot "${TPM_DISKS}/data2.img" "${TPM_DISKS}/hash2.img" "$T3" "tpm swap"
             _assert_no_panic "$T3" "tpm swap"
             _tpm_unpacked "tpm swap" "$T3"
             _tpm_has "tpm swap" "dm-verity integrity VERIFIED" "$T3"
@@ -2109,7 +2091,7 @@ TPMCFG
             T5="${CACHE}/a64-tpm-unverified.log"
             _tpm_cfg "${TW}/c.json" "$RH" false true "" ""
             _tpm_initrd "${TW}/c.json"
-            _tpm_boot "${TPM_DISKS}/data-corrupt.img" "${TPM_DISKS}/hash.img" "$T5"
+            _tpm_boot "${TPM_DISKS}/data-corrupt.img" "${TPM_DISKS}/hash.img" "$T5" "tpm unverified"
             _assert_no_panic "$T5" "tpm unverified"
             _tpm_unpacked "tpm unverified" "$T5"
             _tpm_has "tpm unverified" "dm-verity verification FAILED" "$T5"
@@ -2124,7 +2106,7 @@ TPMCFG
         SV="${SV}$(_svc kyb-read-other "$FX" '"read", "/verified/other.txt"' '')"
         _tpm_cfg "${TW}/c.json" "$RH" false false ", \"root_mount\": \"/verified\"" "$SV"
         _tpm_initrd "${TW}/c.json"
-        _tpm_boot "${TPM_DISKS}/data-corrupt.img" "${TPM_DISKS}/hash.img" "$T4"
+        _tpm_boot "${TPM_DISKS}/data-corrupt.img" "${TPM_DISKS}/hash.img" "$T4" "tpm corrupt"
         _assert_no_panic "$T4" "tpm corrupt"
         _tpm_unpacked "tpm corrupt" "$T4"
         _tpm_has "tpm corrupt" "dm-verity verification FAILED" "$T4"
@@ -2145,37 +2127,12 @@ fi
 # =============================================================================
 echo
 echo "=== pass 8: aarch64 minimal board (built-in services, console shell) ==="
-# Boot $1 with the log $2 and type on its console. The rest comes in threes: a string,
-# seconds, a line. The line is typed that long after the string is in the log.
+# $1 = initramfs, $2 = output file, $3 = its name, then STRING LINE pairs.
 _console_boot() {
-    local img="$1" log="$2" qpid
-    shift 2
-    rm -f "$log" "$log.fifo"
-    mkfifo "$log.fifo"
-    timeout "$TIMEOUT_S" qemu-system-aarch64 \
-        -M virt,dtb-randomness=off -cpu cortex-a57 -m 512M -smp 1 \
-        -nic none \
-        -kernel "$KERNEL" -initrd "$img" \
-        -append "console=ttyAMA0 kybernet.harness=loop panic=1" \
-        -nographic -no-reboot -monitor none -serial stdio < "$log.fifo" > "$log" 2>&1 &
-    qpid=$!
-    exec 7> "$log.fifo"
-    while [ $# -ge 3 ] && kill -0 "$qpid" 2> /dev/null; do
-        if grep -aqF "$1" "$log"; then
-            sleep "$2"
-            printf '%s\n' "$3" >&7
-            shift 3
-        else
-            sleep 1
-        fi
-    done
-    wait "$qpid" 2> /dev/null || true
-    exec 7>&-
-    rm -f "$log.fifo"
-    _check_qemu_env "$log"
+    _typed_boot "$1" "console=ttyAMA0 kybernet.harness=loop panic=1" "$2" "$3" "$TIMEOUT_S" "${@:4}"
 }
 OUT8="${CACHE}/a64-minimal.log"
-_console_boot "$MCPIO" "$OUT8" 'kyb-session> ' 0 'typed-at-the-console'
+_console_boot "$MCPIO" "$OUT8" "minimal board" 'kyb-session> ' 'typed-at-the-console'
 _assert_no_panic "$OUT8" "minimal board"
 _prop "the loopback interface is up" 'kybernet: loopback interface up' "$OUT8" 'loopback'
 _prop "agnos-init, from argonaut's own set, completed" 'completed \(oneshot\): agnos-init' "$OUT8" 'agnos-init'
@@ -2203,10 +2160,10 @@ echo
 echo "=== pass 9: aarch64 emergency shell beside a console session ==="
 OUT9="${CACHE}/a64-session.log"
 OUT9O="${CACHE}/a64-session-open.log"
-_console_boot "${CACHE}/initramfs-a64-session.cpio.gz" "$OUT9" \
-    'Password: ' 2 'hunter2' 'kyb-recovery> ' 0 'typed-in-recovery'
-_console_boot "${CACHE}/initramfs-a64-session-open.cpio.gz" "$OUT9O" \
-    'kyb-recovery> ' 0 'typed-in-recovery'
+_console_boot "${CACHE}/initramfs-a64-session.cpio.gz" "$OUT9" "session, password" \
+    'Password: ' 'hunter2' 'kyb-recovery> ' 'typed-in-recovery'
+_console_boot "${CACHE}/initramfs-a64-session-open.cpio.gz" "$OUT9O" "session, no password" \
+    'kyb-recovery> ' 'typed-in-recovery'
 for _s in "password:$OUT9" "no password:$OUT9O"; do
     _l="[${_s%%:*}]"
     _o="${_s#*:}"
@@ -2225,6 +2182,10 @@ for _s in "password:$OUT9" "no password:$OUT9O"; do
     _prop "$_l the session was stopped" 'console session stopped: agnoshi' "$_o" 'agnoshi|emergency'
     _prop_absent "$_l it did not read what was typed after that" 'ST\[agnoshi\]-TYPED=' "$_o"
     _prop_absent "$_l nor did a process it or a finished service had left behind" 'CHILD-TYPED=' "$_o"
+    _prop "$_l a reader that had been killed was kept from dying" \
+        'ST\[kyb-watch\]-KILLED-NOT-GONE=kyb-once' "$_o" 'kyb-watch|kyb-once'
+    _prop "$_l and was gone when the recovery shell started" \
+        'ST\[emergency-shell\]-HELD-LEFT=0' "$_o" 'emergency'
     _prop "$_l the recovery shell read its line" \
         'ST\[emergency-shell\]-TYPED=typed-in-recovery' "$_o" 'emergency|TYPED'
     _prop "$_l and ran to its end" 'ST\[emergency-shell\]-DONE=1' "$_o" 'emergency'

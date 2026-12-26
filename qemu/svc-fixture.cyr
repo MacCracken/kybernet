@@ -51,7 +51,11 @@
 #   conwait <n> <service>...  wait until n processes in those services' cgroups are
 #                    blocked in a read of /dev/console, up to 20 s, and report how many
 #                    as CONSOLE-READERS. Exits 3 when there are fewer (1.13.0). It runs
-#                    as root, because it reads /proc/<pid>/syscall.
+#                    as root, because it reads /proc/<pid>/syscall. It leaves a child
+#                    behind that traces the first process of the FIRST service named.
+#                    When that process is killed it stops on its way out, still in its
+#                    cgroup. The child reports that as KILLED-NOT-GONE and lets it go
+#                    half a second later.
 #   until <service>  stay up until that service has run and gone, then exit 0: a service
 #                    that ends with its last client (1.13.0). It runs as root, because a
 #                    service's cgroup is closed to others.
@@ -117,6 +121,8 @@ include "lib/chrono.cyr"
 var CONSOLE = "/dev/console";
 # Staged on the boards whose emergency prompt has other readers of the console to beat.
 var READERS_MARK = "/etc/kyb-console-readers";
+# The service on those boards whose reader is kept from dying (see conwait).
+var HELD = "kyb-once";
 
 # GLOBAL scope: `var X[N]` is N SLOTS, i.e. N * 8 bytes (standing rule 2).
 var _CMD[64];        # /proc/self/cmdline: 512 bytes
@@ -600,6 +606,8 @@ fn do_shell() {
     report_status();
     report_env();
     if (sys_access(READERS_MARK, 0) == 0) {
+        # Killed before this shell was started, so none of it may be left.
+        if (service_procs(HELD) > 0) { emit_kv("HELD-LEFT", "1"); } else { emit_kv("HELD-LEFT", "0"); }
         sys_write(0, "kyb-recovery> ", 14);
         report_typed(0, "TYPED");
     }
@@ -786,6 +794,51 @@ fn console_readers(service) {
     return count;
 }
 
+# The stdlib has no ptrace. ⚠ Check with `qemu-aarch64 -strace` at every toolchain bump
+# that 117 is still sent as it stands (standing rule 1).
+#ifdef CYRIUS_ARCH_X86
+enum FxPtraceNr { FX_SYS_PTRACE = 101; }
+#endif
+#ifdef CYRIUS_ARCH_AARCH64
+enum FxPtraceNr { FX_SYS_PTRACE = 117; }
+#endif
+enum FxPtrace {
+    PTRACE_CONT = 7;
+    PTRACE_SEIZE = 0x4206;
+    PTRACE_O_TRACEEXIT = 0x40;
+    PTRACE_EXIT_STOP = 0x605;    # wait status >> 8: PTRACE_EVENT_EXIT over SIGTRAP
+    FX_WALL = 0x40000000;        # __WALL, for a tracee that is not this process's child
+}
+
+# Hold a process of `service` on its way out: seized with PTRACE_O_TRACEEXIT it goes on
+# with its read, and when it is killed it stops before it leaves its cgroup, until it is
+# continued. 0 when that was done.
+fn hold_the_killed(service) {
+    if (service_procs(service) <= 0) { return 3; }
+    var pid = parse_uint(&_ST);
+    if (syscall(FX_SYS_PTRACE, PTRACE_SEIZE, pid, 0, PTRACE_O_TRACEEXIT) < 0) { return 3; }
+    var st[8];
+    store64(&st, 0);
+    if (sys_waitpid(pid, &st, FX_WALL) != pid) { return 3; }
+    if (((load32(&st) & 0xFFFFFF) >> 8) != PTRACE_EXIT_STOP) { return 3; }
+    emit_kv("KILLED-NOT-GONE", service);
+    sleep_ms(500);
+    if (syscall(FX_SYS_PTRACE, PTRACE_CONT, pid, 0, 0) < 0) { return 3; }
+    return 0;
+}
+
+# 1 when the first process of `service` has a tracer.
+fn is_traced(service) {
+    if (service_procs(service) <= 0) { return 0; }
+    store8(&_NUMB + fmt_int_buf(parse_uint(&_ST), &_NUMB), 0);
+    if (path_join3("/proc/", &_NUMB, "/status") < 0) { return 0; }
+    if (read_into(&_PATH, &_ST, 8192) <= 0) { return 0; }
+    var at = strstr(&_ST, "TracerPid:");
+    if (at < 0) { return 0; }
+    if (parse_uint(&_ST + at + 11) > 0) { return 1; }
+    return 0;
+}
+
 fn do_conwait(want) {
     load_cgroup();
     if (want <= 0 || argv_at(3) == 0 || open_sink() < 0) { return 3; }
@@ -804,6 +857,16 @@ fn do_conwait(want) {
     store8(&_NUMB + fmt_int_buf(have, &_NUMB), 0);
     emit_kv("CONSOLE-READERS", &_NUMB);
     if (have < want) { return 3; }
+    var pid = sys_fork();
+    if (pid < 0) { return 3; }
+    if (pid == 0) { sys_exit(hold_the_killed(argv_at(3))); }
+    # Not before the child has it: the end of this process is what lets the boot go on.
+    var tries = 0;
+    while (is_traced(argv_at(3)) == 0) {
+        tries = tries + 1;
+        if (tries > 1000) { return 3; }
+        sleep_ms(5);
+    }
     return 0;
 }
 

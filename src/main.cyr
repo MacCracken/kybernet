@@ -543,39 +543,6 @@ fn reload_config() {
     return 1;
 }
 
-# Prompt for the emergency password on a REAL console and return its length,
-# or -1. `fd` must be an interactive descriptor from console_open_rw().
-#
-# Echo suppression is best-effort and deliberately non-fatal: refusing to
-# accept a password because the terminal could not be reconfigured would be a
-# self-inflicted lockout on the one path an operator reaches when the machine
-# is already broken. It is logged instead, so an operator knows their password
-# was visible.
-fn _prompt_password(fd, buf, cap) {
-    sys_write(fd, "Password: ", 10);
-
-    var saved = alloc(TERMIOS_SIZE);
-    var quiet = termios_echo_off(fd, saved);
-    if (quiet == 0) {
-        klog("emergency shell: could not disable echo - password will be VISIBLE");
-    }
-
-    # The deadline in _read_line_fd is only real if the descriptor is
-    # non-blocking — a canonical-mode tty otherwise parks the first read until
-    # a line arrives and the loop never re-tests the clock. Cleared again
-    # below, on every path, because this same fd becomes the shell's stdin.
-    var nb = console_set_nonblock(fd, 1);
-
-    var plen = _read_line_fd(fd, buf, cap, 120000);
-    if (nb == 1) { console_set_nonblock(fd, 0); }
-
-    # Restore on EVERY path — success, wrong password, empty, timeout. Echo
-    # left off would hand the operator a shell that shows nothing they type.
-    if (quiet == 1) { termios_restore(fd, saved); }
-    sys_write(fd, "\n", 1);
-    return plen;
-}
-
 # Flatten argonaut's EmergencyShellConfig environment map into an execve
 # envp array. Returns a NULL-terminated array of "KEY=value" cstrs.
 #
@@ -612,8 +579,9 @@ fn _emerg_envp(esc) {
     return envp;
 }
 
-# How long a console session gets to exit on SIGTERM before argonaut sends SIGKILL.
-enum ConsoleSession { CON_SESSION_STOP_MS = 1000; }
+# How long a console session gets to exit on SIGTERM before argonaut sends SIGKILL, and
+# how many naps of 2 ms the processes killed after it get to be gone.
+enum ConsoleSession { CON_SESSION_STOP_MS = 1000; CON_SESSION_GONE_STEPS = 500; }
 
 # Every service start_services has tried to start, as cstrs, in the order it did: a
 # dependency before its dependents. 0 until the waves run. A dependency cycle starts
@@ -633,6 +601,12 @@ var g_start_order = 0;
 #
 # A service that has finished has no process to stop, and one it left behind reads just
 # as well, so its cgroup is killed too. It is not started again: it had done its work.
+#
+# ⚠ KILLED IS NOT GONE (standing rule 36). cgroup.kill returns before anything has died,
+# and a process killed in its read still takes a line that arrives before it has run
+# again. It dies with the line, and nothing prints it. So this returns only when those
+# cgroups are empty, and the prompt comes after that.
+#
 # ⚠ A PID IN THE RECORD DOES NOT SAY THAT THE SERVICE RUNS. No reactor has swept yet, so
 # one that has exited since its start still has its pid there. svc_has_exited asks the
 # process, and the exit is left for the reactor, which reaps it and applies the restart
@@ -660,6 +634,11 @@ fn console_sessions_stop() {
         klog2("emergency shell: console session stopped: ", vec_get(running, si));
     }
     for (var gi = 0; gi < vec_len(group); gi = gi + 1) { kill_cgroup(vec_get(group, gi)); }
+    for (var wi = 0; wi < vec_len(group); wi = wi + 1) {
+        if (cgroup_wait_empty(vec_get(group, wi), CON_SESSION_GONE_STEPS) == 0) {
+            klog2("emergency shell: a console session's process would not go: ", vec_get(group, wi));
+        }
+    }
     return running;
 }
 
@@ -756,7 +735,7 @@ fn drop_to_emergency() {
         # for the NUL. A password that does not fit is now an explicit -2
         # rather than a silent truncation.
         var pbuf = alloc(512);
-        var plen = _prompt_password(con, pbuf, 512);
+        var plen = _prompt_password(con, pbuf, 512, 120000);
         var granted = 0;
         if (plen == 0 - 2) {
             klog("emergency shell: password too long for the input buffer");

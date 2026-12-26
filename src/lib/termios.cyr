@@ -68,11 +68,13 @@ fn termios_set(fd, buf, flush) {
 # self-inflicted lockout on exactly the path an operator reaches when the
 # machine is already broken. Callers log it and carry on with echo ON.
 #
-# TCSETSF, not TCSETS: anything typed between the prompt appearing and echo
-# being disabled is still sitting in the tty input queue, already echoed. The
-# flush discards it, so a stray keystroke cannot end up prefixed onto the
-# password — and, more usefully, cannot leave a fragment of the password
-# visible if the operator started typing early.
+# TCSETSF, not TCSETS: anything typed before echo went off is still sitting in
+# the tty input queue, already echoed. The flush discards it, so a stray
+# keystroke cannot end up prefixed onto the password.
+#
+# ⚠ SO CALL IT BEFORE THE PROMPT, NEVER AFTER. What the flush discards must be
+# what nobody was asked for. Until 1.13.0 the prompt came first, and the flush
+# could discard the password itself (_prompt_password in console_io.cyr).
 #
 # ECHONL is cleared alongside ECHO: with ECHO off but ECHONL on, the terminal
 # still echoes the newline, which is harmless but makes the prompt behave

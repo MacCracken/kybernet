@@ -7,7 +7,7 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
-## [1.13.0] — 2026-12-24
+## [1.13.0] — 2026-12-25
 
 **A minimal board gives you a shell.** argonaut's own BOOT_MINIMAL services, daimon and the console
 agnoshi, had never been booted by any gate. Booted on 1.12.0, that board opens the emergency shell:
@@ -18,9 +18,12 @@ repaired, and both boot gates boot that board now and type into its shell.
 
 **cyrius 6.7.18 → 6.7.24, argonaut 1.20.0 → 1.21.0, libro 2.11.3 → 2.15.0, sigil 3.13.15 → 3.14.8 and
 agnostik 2.0.0 → 2.0.1.** With them kybernet boots on a CPU without an invariant TSC, PID 1 waits for
-no random bytes, and the x86_64 binary is half its size: 1,143,360 → 561,632 B.
+no random bytes, and the x86_64 binary is half its size: 1,143,360 → 565,816 B.
 
-Suite 1096 → 1123 (aarch64 1091 → 1118). Harness 200 → 257, aarch64 boot gate 258 → 316.
+**The emergency password can be typed the moment its prompt shows.** Until now a line typed at once was shown
+on the console and then thrown away.
+
+Suite 1096 → 1138 (aarch64 1091 → 1133). Harness 200 → 263, aarch64 boot gate 258 → 320.
 
 ### ⚠ Check before you upgrade
 
@@ -75,6 +78,18 @@ makes it `root:root 0600`.
     or a finished oneshot did, is killed.
   - A root service in that group is stopped like the rest. One outside it can open the console too, as
     root always could, and is not stopped.
+  - kybernet prompts when everything it killed is gone, not when it has been killed. A process killed in its
+    read still takes a line that arrives before it has run again, and dies with it. The wait is bounded, and a
+    process that will not go is named on the console.
+
+### Fixed
+
+- **A password typed as soon as the emergency prompt shows is no longer thrown away.** kybernet wrote `Password: `
+  and turned echo off after it, with the call that also discards what the terminal has already received. A
+  line that came in between was echoed in clear and discarded. kybernet went on waiting, gave up after 120 s with
+  `AUTHENTICATION FAILED` and halted, so the board had to be reset. A person rarely types that fast. A script on a
+  serial line does, and so can anyone while the machine is busy between the two steps. Echo goes off first now,
+  and the prompt comes last. What is typed before the prompt is still discarded, as it was.
 
 ### Fixed, by the new pins
 
@@ -140,28 +155,55 @@ makes it `root:root 0600`.
   daimon, one that asks for a password and one that does not. Each holds daimon's stage back until four
   processes are blocked in a read of the console: agnoshi, a child it left in a session of its own, and
   one each left behind by a oneshot and by a `simple` service that have finished. The gate requires that,
-  then the stop. The password must reach the prompt, and a line typed at the recovery shell must reach
-  that shell. Four running services, agnoshi and three that need it one after the other, must stop last
-  to first and start again first to last. No other service may be stopped or started, the reactor must
-  reap the `simple` one that had exited and nothing else, and the session must prompt again.
-  - Seventeen changes to the stop and the start, each built on its own, turn the x86_64 pass red: (1) no
+  then the stop. The oneshot's reader is traced, and held for half a second between its kill and its death.
+  The recovery shell must find it gone. The password must reach the prompt, and a line typed at the recovery
+  shell must reach that shell. Four running services, agnoshi and three that need it one after the other,
+  must stop last to first and start again first to last. No other service may be stopped or started, the
+  reactor must reap the `simple` one that had exited and nothing else, and the session must prompt again.
+  - Eighteen changes to the stop and the start, each built on its own, turn the x86_64 pass red: (1) no
     stop before the prompt, (2) no stop before a shell without a password, (3) no kill of what was left
     behind, (4) a kill only where the service still ran, (5) no stop of the service's own process, (6) no
     check of the group, (7) no look at supplementary groups, (8) root services left out, (9) no check for
     a pid, (10) a pid taken for a running service, (11) every service taken for an exited one, (12) that
     question asked between the stops and not before the first, (13) a stop in the first order, (14) a
     start in the last order, (15) both in the order of the hash, which one board of two got right by
-    chance, (16) no start afterwards, (17) only running services remembered. With 1, 3 and 4 a process
-    that is not the prompt reads the password and prints it. On aarch64, 3, 9, 10 and 14 were built too,
-    and turn that pass red.
+    chance, (16) no start afterwards, (17) only running services remembered, (18) no wait for what was
+    killed. With 1, 3 and 4 a process that is not the prompt reads the password and prints it. On aarch64, 3,
+    9, 10, 14 and 18 were built too, and turn that pass red.
   - Booted once by hand on x86_64 with the released agnoshi 2.2.0 as the session, blocked in its read:
     it was stopped, the password opened the recovery shell, and it prompted again and answered a line
     after that.
 - **A loopback interface that cannot be raised, on aarch64.** The intact edge board's PID 1 boots without
   CAP_NET_ADMIN. The warning must carry its errno on the console and in dmesg, and the boot must go on.
-- **Suite +27:** nine on who is in the console's group, eight on what config.json may hold, five on
-  telling that a service has exited, three on the loopback interface, one on the group id and one on the
-  console grant.
+- **Both gates type a line when its prompt is there** (`qemu/console.sh`, new). They read the guest's output as it
+  comes and answer the moment the string is complete. The x86_64 gate typed the password 8 s into the boot,
+  whatever the screen showed. The aarch64 gate looked once a second and then waited 2 s more, which hid the
+  fault above. With the prompt written first again the unit suite fails every time, and the password is lost in
+  19 of 20 aarch64 boots and 7 of 20 on x86_64. As it is now, 480 boots lost no line with QEMU held for 4 s right
+  after it had printed the prompt, forty boots of each kind on each arch.
+- **A boot that does not end is named.** Every boot of both gates has a name. When one runs into its time limit,
+  the gate fails with that name, what it was waiting for and where the log ends, and goes on with the rest.
+  Such a boot was cut off without a word, and only what was missing from its log showed.
+- **A refused password must leave the board halted, on x86_64 too.** The gate watches for 5 s after the refusal, once
+  per credential format, and fails if the board powers off or restarts.
+- **Both boot budgets count the guest's instructions** (`-icount`), **not the host's time.** A busy host failed them
+  with nothing wrong in kybernet. The new clock reads less than the old one, so each budget is lower than it was, and
+  as strict.
+  - On aarch64 one binary took 2,515 ms on an idle host and 5,603 ms on a busy one, against a budget of 4,000. One
+    image now gives one span, busy host or not. The gate archives its image anew on every run, and over 80 images the
+    span was 1,785 to 1,899 ms. The budget is 3,300 ms.
+  - On x86_64 one tree took about 800 ms at best and 1,008 to 1,314 ms on a busy host, against 1,200. The best of
+    three boots counted, and it could be over too. The timed boot is one of its own now, on QEMU's software engine.
+    It adds about half a minute to the gate and reads 549 to 630 ms over 36 images on two kernels. The budget is
+    950 ms.
+- **The aarch64 gate's downloads have a time limit** and are tried again. A server that stalled held the gate until
+  CI's own limit of six hours.
+- **CI shows the failed lines of the aarch64 boot gate as annotations**, which can be read without a GitHub login.
+  GitHub keeps ten for a step. A boot that did not end comes first, and when more than ten lines failed, one
+  annotation holds several.
+- **Suite +42:** ten on the password prompt, five on waiting for a killed service, nine on who is in the
+  console's group, eight on what config.json may hold, five on telling that a service has exited, three on the
+  loopback interface, one on the group id and one on the console grant.
 - **The aarch64 boot must never seed the kernel's random pool.** The gate asserted that the pool was seeded after
   phase 1, so it held the wait in place. The boot is still starved, and a pool seeded at any time now
   means that something waited.
@@ -188,13 +230,13 @@ makes it `root:root 0600`.
 
 | | 1.12.0 | 1.13.0 | |
 |---|---:|---:|---:|
-| kybernet x86_64 | 1,143,360 | **561,632** | −51% |
-| kybernet aarch64 | 2,736,272 | **1,737,168** | −37% |
+| kybernet x86_64 | 1,143,360 | **565,816** | −51% |
+| kybernet aarch64 | 2,736,272 | **1,737,256** | −37% |
 | agnos-init x86_64 | 570,288 | **71,672** | −87% |
 | agnos-init aarch64 | 2,593,408 | **1,640,432** | −37% |
 
-On x86_64 the data segment of kybernet falls from 508,128 to 32,824 B in the file and the code from 633,600 to
-528,136.
+On x86_64 the data segment of kybernet falls from 508,128 to 32,912 B in the file and the code from 633,600 to
+529,160.
 
 ### Performance
 

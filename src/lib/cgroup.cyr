@@ -410,6 +410,32 @@ fn kill_cgroup(service) {
     return Ok(killed);
 }
 
+# 1 while a process lives in the service's cgroup or in one below it. 0 when none does,
+# and when there is no such cgroup. The kernel keeps the answer in cgroup.events.
+fn cgroup_is_populated(service) {
+    if (cgroup_name_is_safe(service) == 0) { return 0; }
+    var buf[128];
+    var n = file_read_all(str_data(cgroup_file(service, "cgroup.events")), &buf, 127);
+    if (n <= 0) { return 0; }
+    store8(&buf + n, 0);
+    if (strstr(&buf, "populated 1") >= 0) { return 1; }
+    return 0;
+}
+
+# Wait until the service's cgroup is empty, for at most `steps` naps of 2 ms. Returns 1
+# when it is, 0 when the steps ran out.
+#
+# ⚠ COUNTED IN NAPS, NOT BY THE CLOCK. A nap is what lets a killed process run and be
+# gone. A machine that stands still for a second (a paused or starved VM) finds a deadline
+# passed when nothing has run at all.
+fn cgroup_wait_empty(service, steps) {
+    for (var i = 0; i < steps; i = i + 1) {
+        if (cgroup_is_populated(service) == 0) { return 1; }
+        sleep_ms(2);
+    }
+    return 1 - cgroup_is_populated(service);
+}
+
 # ================================================================
 # Agnostik integration
 # ================================================================

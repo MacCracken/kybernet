@@ -46,7 +46,7 @@ Requires Cyrius 6.7.24 (`cyriusly install 6.7.24 && cyriusly use 6.7.24`).
 cyrius deps                                # Resolve deps from cyrius.cyml into lib/
 CYRIUS_DCE=1 cyrius build src/main.cyr build/kybernet   # Build (DCE recommended)
 CYRIUS_DCE=1 cyrius build src/agnos_init.cyr build/agnos-init   # agnos-init (see below)
-cyrius test src/test.cyr                   # Run 1123 tests
+cyrius test src/test.cyr                   # Run 1138 tests
 cyrius bench src/bench.cyr                 # Run benchmarks
 ```
 
@@ -66,11 +66,11 @@ is never linked into PID 1.
 
 | Module | Lines | What |
 |--------|-------|------|
-| main | 2217 | Boot sequence, argonaut init, event loop, emergency shell, shutdown |
+| main | 2196 | Boot sequence, argonaut init, event loop, emergency shell, shutdown |
 | svc_config | 1568 | JSON → ServiceDefinition; security, limits and edge blocks; config-read classification |
 | edge_boot | 1001 | Verified-boot pre-flight: TPM PCR, dm-verity verify and open, the PCR 15 measure, LUKS2 unlock and cap |
 | emergency_auth | 687 | Argon2id credential: record format, parameter bounds, legacy migration, file-vs-key source |
-| cgroup | 731 | Cgroup v2 controllers, paths, limits, move, kill, teardown |
+| cgroup | 757 | Cgroup v2 controllers, paths, limits, move, kill, wait, teardown |
 | notify | 520 | sd_notify socket (READY, STOPPING, WATCHDOG, STATUS, RELOADING) |
 | seccomp | 516 | Seccomp BPF filter builder + loader |
 | privdrop | 437 | Capability dropping + no_new_privs + agnostik bridge |
@@ -80,16 +80,16 @@ is never linked into PID 1.
 | log | 235 | klog / klog2 / kmsg / kmsg2 / slog |
 | boot_stages | 218 | Per-stage work with OK / SKIP / FAIL status |
 | mount | 202 | Data-driven essential mount table; the mount-table cache |
-| termios | 109 | Console echo suppression (hand-rolled ioctl/termios) |
+| termios | 111 | Console echo suppression (hand-rolled ioctl/termios) |
 | console | 113 | stdio redirect; interactive `/dev/console` open |
 | reaper | 109 | Non-blocking waitpid loop, structured results |
 | restart_queue | 101 | Deferred restarts, static storage |
 | signals | 92 | Block 5 signals, create signalfd, classify |
-| console_io | 74 | Bounded line read, integer formatting — testable helpers moved out of main |
+| console_io | 116 | The password prompt, bounded line read, integer formatting — testable helpers moved out of main |
 | cmdline | 56 | `/proc/cmdline` token scanning |
 | loopback | 46 | Raises the loopback interface at boot |
 
-**9,954 lines of Cyrius** across `main.cyr` + 21 modules.
+**10,003 lines of Cyrius** across `main.cyr` + 21 modules.
 
 ## Features
 
@@ -169,7 +169,7 @@ is never linked into PID 1.
 - **Data-driven mount table** — not hardcoded per-mount calls
 - **sd_notify compatible** — READY, STOPPING, WATCHDOG, STATUS, RELOADING messages via epoll
 - **String builder** for path construction and logging
-- **1123 tests** (1118 on aarch64 — the seccomp allowlist is arch-specific), 56 benchmarks
+- **1138 tests** (1133 on aarch64 — the seccomp allowlist is arch-specific), 56 benchmarks
 
 ## Dependencies
 
@@ -208,14 +208,14 @@ boot. With the working lane moved onto the caller's arena it costs +25 KB.
 ## Testing
 
 ```sh
-cyrius test src/test.cyr            # 1123 assertions (1118 on aarch64)
+cyrius test src/test.cyr            # 1138 assertions (1133 on aarch64)
 bash scripts/bench-history.sh       # 56 benchmarks, load-tolerant regression gate
 bash qemu/boot-test.sh              # PID-1 boot harness, x86_64 (needs KVM)
 bash qemu/boot-test-aarch64.sh      # PID-1 boot harness, aarch64 (TCG, no KVM)
 ```
 
 The QEMU harness is the gate that matters: it boots kybernet as real PID 1 and
-asserts 257 properties across nine passes — the boot sequence, the reactor
+asserts 263 properties across nine passes — the boot sequence, the reactor
 (that it sleeps rather than spins, and that a SIGHUP spends no arena), dm-verity
 verification against a real image pair on virtio disks, the emergency-auth prompt
 with a password fed over the serial line, the start timeout killing a oneshot
@@ -233,7 +233,7 @@ file leaves no credential, and the config key is never its fallback. After a
 correct password, the shell kybernet execs is a probe that reports its own
 descriptors, signal mask and environment, and the gate checks each one.
 
-The aarch64 harness asserts 316 properties and exists because **a cross-build
+The aarch64 harness asserts 320 properties and exists because **a cross-build
 exiting 0 is not evidence**. It boots `kybernet-aarch64` as PID 1 under TCG —
 an x86 host cannot accelerate aarch64 — against a pinned, sha256-checked kernel.
 Besides the boot sequence, cgroup controllers, a real reactor iteration and a
@@ -244,8 +244,9 @@ placement and limits, dropped and kept capabilities, the uid drop, seccomp
 the health check and watchdog, orphan reaping and sd_notify. It boots with no
 entropy seed (`dtb-randomness=off`), the way a board without a hardware RNG does,
 and checks that the boot really was starved and that nothing waited for the pool. Its
-budget is kybernet's own serial-timestamp span, never wall time, because under
-emulation wall time measures the emulator. It also runs the x86 harness's edge,
+budget is kybernet's own serial-timestamp span, on a guest clock that counts
+instructions (`-icount`), because under emulation any other clock measures the host.
+It also runs the x86 harness's edge,
 emergency-auth, quiet, minimal-board and console-session passes. There is no aarch64 veritysetup to put in the image, so a
 Cyrius stand-in verifies it, and before any edge boot the stand-in must agree with the
 host's real veritysetup, exit code for exit code, on five cases. The pinned kernel has

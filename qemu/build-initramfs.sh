@@ -1384,6 +1384,12 @@ echo "  staged minimal-board fixture (argonaut's own BOOT_MINIMAL services)"
 # kyb-short is `simple`, and until the reactor sweeps, argonaut's record of it still says
 # that it runs: it must not be stopped, nor run a second time.
 #
+# ⚠ KILLED IS NOT GONE. A process killed in its read still takes a line that arrives
+# before it has run again, so kybernet prompts only when every one of them has died. They
+# are nearly always gone in time by themselves, so the board holds one back: kyb-watch
+# leaves a process behind that traces kyb-once's reader and stops it on its way out, still
+# in its cgroup, for half a second. The recovery shell reports whether it was gone.
+#
 # agnoshi, kyb-con-c, kyb-con-b and kyb-con-a each need the one before, and all have to
 # come back. ⚠ THEIR NAMES RUN THE OTHER WAY ON PURPOSE, so an order by name fails like
 # an order by hash. Each is in the group in its own way: kyb-con-c as root with that gid,
@@ -1462,7 +1468,7 @@ $2
     {
       "name": "kyb-watch",
       "binary": "/usr/bin/kyb-svc-fixture",
-      "args": ["conwait", "4", "agnoshi", "kyb-once", "kyb-short"],
+      "args": ["conwait", "4", "kyb-once", "agnoshi", "kyb-short"],
       "type": "oneshot",
       "restart": "never",
       "depends_on": ["kyb-con-a", "kyb-once", "kyb-short", "kyb-rootlive"]

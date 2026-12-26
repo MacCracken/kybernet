@@ -1532,6 +1532,88 @@ fn test_termios() {
     return 0;
 }
 
+# What a pseudo-terminal needs from ioctl, arch-uniform like the numbers in termios.cyr.
+enum PtyIoctl { TIOCSPTLCK = 0x40045431; TIOCGPTN = 0x80045430; TCXONC = 0x540A; TCOOFF = 0; TCOON = 1; }
+
+# Read what the terminal has printed so far, from the pty's other end, until `want` is in
+# it or `ms` have passed. Appends to `out` from `used` on and returns the new length.
+fn _pty_read_until(master, out, used, cap, want, ms) {
+    var end = monotonic_ms() + ms;
+    while (monotonic_ms() < end && used < cap - 1) {
+        var n = sys_read(master, out + used, cap - 1 - used);
+        if (n > 0) { used = used + n; }
+        store8(out + used, 0);
+        if (strstr(out, want) >= 0) { return used; }
+        if (n <= 0) { sleep_ms(5); }
+    }
+    return used;
+}
+
+# 1.13.0 — the password prompt shows when the password can be typed, and not before.
+#
+# ⚠ THE RACE IS HELD OPEN, NOT RUN. With the terminal's output stopped, the prompt cannot
+# leave _prompt_password. Echo must be off all the same, because that step and its flush
+# come first. With the prompt first the child blocks in that write with echo still on, on
+# every run. The line is then typed the moment the prompt can be read.
+fn test_prompt_password() {
+    println("--- the password prompt (1.13.0) ---");
+    var master = sys_open("/dev/ptmx", O_RDWR | O_NOCTTY | O_NONBLOCK, 0);
+    assert(master >= 0, "prompt: a pseudo-terminal for the console");
+    if (master < 0) { return 0; }
+    var arg[8];
+    store64(&arg, 0);
+    sys_ioctl(master, TIOCSPTLCK, &arg);
+    sys_ioctl(master, TIOCGPTN, &arg);
+    var slave = sys_open(_cat2("/dev/pts/", _u64_str(load32(&arg))), O_RDWR | O_NOCTTY, 0);
+    assert(slave >= 0, "prompt: and its terminal end");
+    if (slave < 0) { sys_close(master); return 0; }
+    assert_eq(sys_ioctl(slave, TCXONC, TCOOFF), 0, "prompt: its output is held back");
+
+    var pid = sys_fork();
+    if (pid == 0) {
+        var buf = alloc(64);
+        var n = _prompt_password(slave, buf, 64, 5000);
+        if (n == 7 && streq(buf, "hunter2") == 1) { sys_exit(7); }
+        sys_exit(1);
+    }
+    assert(pid > 0, "prompt: fork");
+    if (pid <= 0) { sys_close(slave); sys_close(master); return 0; }
+
+    var tio = alloc(TERMIOS_SIZE);
+    var quiet = 0;
+    for (var t = 0; t < 1000 && quiet == 0; t = t + 1) {
+        if (termios_get(slave, tio) == 1 && (load32(tio + TERMIOS_LFLAG_OFF) & TERMIOS_ECHO) == 0) { quiet = 1; }
+        if (quiet == 0) { sleep_ms(5); }
+    }
+    var out = alloc(256);
+    store8(out, 0);
+    var used = _pty_read_until(master, out, 0, 256, "Password", 50);
+    assert_eq(used, 0, "prompt: nothing has been printed yet");
+    assert_eq(quiet, 1, "prompt: and echo is off already, so no flush can follow the prompt");
+
+    sys_ioctl(slave, TCXONC, TCOON);
+    used = _pty_read_until(master, out, used, 256, "Password: ", 5000);
+    assert(strstr(out, "Password: ") >= 0, "prompt: it is printed once the terminal takes output");
+    sys_write(master, "hunter2\n", 8);
+
+    var st[8];
+    store64(&st, 0);
+    var got = 0;
+    for (var w = 0; w < 2000 && got != pid; w = w + 1) {
+        got = sys_waitpid(pid, &st, WNOHANG);
+        if (got != pid) { sleep_ms(5); }
+    }
+    if (got != pid) { sys_kill(pid, SIGKILL); sys_waitpid(pid, &st, 0); }
+    assert_eq(load32(&st), 7 << 8, "prompt: a line typed as soon as it shows is the password");
+    used = _pty_read_until(master, out, used, 256, "hunter2", 50);
+    assert(strstr(out, "hunter2") < 0, "prompt: the password is not echoed");
+    termios_get(slave, tio);
+    assert((load32(tio + TERMIOS_LFLAG_OFF) & TERMIOS_ECHO) != 0, "prompt: echo is back on afterwards");
+    sys_close(slave);
+    sys_close(master);
+    return 0;
+}
+
 fn test_emergency_auth() {
     println("--- emergency shell auth (1.5.4) ---");
     var esc = emergency_shell_default();
@@ -2251,6 +2333,34 @@ fn test_cgroup_child_walk() {
     assert(_ad_t_mode(_cat2(top, "/cgroup.procs")) != 0 - 1, "cgwalk: a file is not a cgroup, and stays");
     assert(_ad_t_mode(top) != 0 - 1, "cgwalk: the top directory is left for the caller");
     sys_unlink(_cat2(top, "/cgroup.procs"));
+    sys_rmdir(top);
+    return 0;
+}
+
+# Whether a service's cgroup still holds a process, read the way the kernel words it. The
+# root is a plain directory here. The boot gates hold a killed process back in a real one.
+fn test_cgroup_wait_empty() {
+    println("--- a killed service's cgroup is waited for ---");
+    var top = "build/kyb_cgwait_t";
+    var ev = _cat2(top, "/kybernet.slice/ssh.service/cgroup.events");
+    sys_mkdir(top, 493);
+    sys_mkdir(_cat2(top, "/kybernet.slice"), 493);
+    sys_mkdir(_cat2(top, "/kybernet.slice/ssh.service"), 493);
+    var root = CGROUP_ROOT;
+    CGROUP_ROOT = top;
+    _cg_cache_reset_all();
+    _write_file(ev, "populated 1\nfrozen 0\n", 420);
+    assert_eq(cgroup_is_populated("ssh.service"), 1, "cgwait: a cgroup with a process in it is not empty");
+    assert_eq(cgroup_wait_empty("ssh.service", 3), 0, "cgwait: and the wait for it ends");
+    _write_file(ev, "populated 0\nfrozen 1\n", 420);
+    assert_eq(cgroup_is_populated("ssh.service"), 0, "cgwait: a cgroup without one is empty, frozen or not");
+    assert_eq(cgroup_wait_empty("ssh.service", 0), 1, "cgwait: an empty one needs no wait");
+    sys_unlink(ev);
+    assert_eq(cgroup_wait_empty("ssh.service", 0), 1, "cgwait: neither does one that is gone");
+    CGROUP_ROOT = root;
+    _cg_cache_reset_all();
+    sys_rmdir(_cat2(top, "/kybernet.slice/ssh.service"));
+    sys_rmdir(_cat2(top, "/kybernet.slice"));
     sys_rmdir(top);
     return 0;
 }
@@ -4605,6 +4715,7 @@ fn main() {
     test_console_io_helpers();
     test_slog_json();
     test_termios();
+    test_prompt_password();
     test_emergency_auth();
     test_emergency_cred_format();
     test_emergency_cred_verify();
@@ -4654,6 +4765,7 @@ fn main() {
     test_svc_has_exited();
     test_agnos_devices_grant();
     test_cgroup_child_walk();
+    test_cgroup_wait_empty();
     return assert_summary();
 }
 var exit_code = main();

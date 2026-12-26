@@ -74,11 +74,12 @@ All under `src/lib/`, included by `src/main.cyr`.
 | `log.cyr` | `klog` / `klog2` / `kmsg` / `kmsg2` / `slog` (factored out at 1.2.0) |
 | `cmdline.cyr` | `/proc/cmdline` token scanning (factored out at 1.5.7) |
 | `console.cyr` | stdio redirect; `console_open_rw()` for interactive reads |
+| `console_io.cyr` | The emergency password prompt, the bounded line read, integer formatting |
 | `termios.cyr` | Console echo suppression — hand-rolled ioctl/termios (1.5.8) |
 | `signals.cyr` | signalfd for SIGCHLD, SIGTERM, SIGINT, SIGHUP, SIGPWR |
 | `reaper.cyr` | Zombie reaping via `sys_waitpid(-1, WNOHANG)` |
 | `mount.cyr` | Essential filesystems, data-driven mount table; the mount-table cache, read with the stdlib's `file_read_whole_into` up to 1 MiB (1.7.11; kybernet's own `read_whole.cyr` from 1.7.8) |
-| `cgroup.cyr` | Cgroup v2: controllers, create, limits, delegation, move, kill, cleanup (children first) |
+| `cgroup.cyr` | Cgroup v2: controllers, create, limits, delegation, move, kill, wait until empty, cleanup (children first) |
 | `loopback.cyr` | Raises `lo`, so a service on 127.0.0.1 can be reached and probed (1.13.0) |
 | `privdrop.cyr` | Privilege drop: capabilities, supplementary groups, no_new_privs, agnostik bridge |
 | `eventloop.cyr` | epoll multiplexer; arch-gated `struct epoll_event` ABI |
