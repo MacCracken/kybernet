@@ -3,7 +3,7 @@
 Forward work only. What shipped is in [CHANGELOG.md](../../CHANGELOG.md), and what is true
 right now, gate counts included, is in [state.md](state.md).
 
-**Current release: 1.13.0** (cyrius 6.7.24, argonaut 1.21.0, libro 2.15.0, agnostik 2.0.1,
+**Current release: 1.13.1** (cyrius 6.7.24, argonaut 1.21.0, libro 2.15.0, agnostik 2.0.1,
 sigil 3.14.8).
 
 **Every open item has a target release.** The order is the dependency order: a later release
@@ -13,7 +13,7 @@ under a release or under Gated, never in a list of its own. A finished item is d
 a finished release's section goes with it. A version is for code: docs and roadmap changes
 never take one, and a comment-only item ships with a release that has code in it.
 
-**Open: 10** (`grep -c '^- \[ \]'` against this file).
+**Open: 11** (`grep -c '^- \[ \]'` against this file).
 
 ---
 
@@ -21,7 +21,7 @@ never take one, and a comment-only item ships with a release that has code in it
 
 | Release | Theme | Items | Waits on |
 |---|---|---:|---|
-| [Gated](#gated) | Unnumbered until the gate opens | 10 | hardware, a consumer, or a design |
+| [Gated](#gated) | Unnumbered until the gate opens | 11 | hardware, a consumer, or a design |
 
 **Every release:** the full release gates in CLAUDE.md, including the benchmark gate, then the
 sibling-free reproduction.
@@ -54,6 +54,17 @@ Each takes the next free number when its gate opens.
       because `init_reap_services` drops the status of a service that ends between its own pid
       probe and the `waitpid(-1)` behind it. When it matches that pid and keeps the status,
       `reap_child` and `record_service_exit` can go. The reap pass of both harnesses decides.
+
+**Gate: a design for where the TPM token is kept.**
+
+- [ ] **Keep the data volume's LUKS2 header on the verified root.** kybernet checks which
+      cipher the opened volume uses, and nothing checks the header itself: it lies on the
+      disk beside the data, and whoever can write there can change it (SECURITY.md).
+      cryptsetup opens a volume with a header from another place (`--header`), and one kept
+      on the root is covered by dm-verity, so kybernet would pass it that file. The token is
+      what stands in the way. It is part of the header and sealed to PCR 15, which is
+      computed from the root's hash, so a root that holds the header would have to be hashed
+      before the token it contains can be made.
 
 **Gate: a sink for service output.**
 

@@ -7,6 +7,130 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [1.13.1] — 2026-12-27
+
+**An edge board goes on only when its data volume is encrypted with a cipher that kybernet accepts.** With
+`luks_enabled`, kybernet opens the volume with `cryptsetup open` and took its exit status 0 as success. That
+status says that the volume is open. It does not say how it is encrypted: cryptsetup uses whatever cipher the
+volume's header names. kybernet now reads the open volume's table from the kernel, closes a volume it does
+not accept, and refuses the boot.
+
+Suite 1179 → 1248 (aarch64 1174 → 1243). Harness 273 → 304, aarch64 boot gate 331 → 365.
+
+### ⚠ Check before you upgrade
+
+Only boards with `luks_enabled` are concerned.
+
+- **Two ciphers are accepted:** `aes-xts-plain64`, which is what `cryptsetup luksFormat` makes unless it is told
+  otherwise, and `xchacha20,aes-adiantum-plain64`, made for CPUs without AES instructions. No key in config.json
+  adds another.
+- **Look before you upgrade a board.** On the running board, run `cryptsetup status agnos-data` (or its
+  `luks_name`). The board can be upgraded when all three of these hold:
+  - the line `cipher:` names one of the two;
+  - there is no line `integrity:`;
+  - there is no line `reencryption:`.
+
+  ⚠ `cipher:` alone is not enough. For a volume made with `--integrity` it names an accepted cipher all the same,
+  and for one whose re-encryption is not finished it names the new cipher only.
+- **A board with another cipher does not boot any more.** It names the cipher, closes the volume and refuses the
+  boot in the way it does when the TPM releases no key: with the emergency shell if the board has a credential,
+  and without one by powering off.
+
+  ```
+  kybernet: edge boot: data volume refused, its cipher is not accepted: aes-cbc-essiv:sha256
+  kybernet: FATAL: LUKS unlock FAILED - the data volume's encryption was not accepted
+  ```
+
+  `kybernet.edge=permissive` on the kernel command line boots it, without the data volume.
+- **Re-encrypt such a volume first**, while it is closed, with one of its passphrases:
+
+  ```sh
+  cryptsetup reencrypt --key-slot <the passphrase's slot> --cipher aes-xts-plain64 --key-size 512 <device>
+  cryptsetup token remove --token-id 0 <device>
+  ```
+
+  The first keeps that one key slot and drops the others, the TPM's among them, so the TPM has to be enrolled
+  again as before. The second removes the old token: kybernet uses token 0, and with the old one still there
+  the new one is token 1.
+- **A volume made with `--integrity` is refused**, because the kernel's table gives its cipher another name.
+  `cryptsetup reencrypt` does not take such a volume. Copy the data off it, make the volume again without
+  `--integrity`, and enrol the TPM as before.
+- **Finish a re-encryption that has been started**, with `cryptsetup reencrypt --resume-only <device>`. Until then a
+  part of the volume still has its old cipher, or none, and that part is judged as well.
+
+### Added — the look at the data volume's cipher
+
+- **Every target of the volume's table has to be dm-crypt with an accepted cipher, and together they have to
+  cover the device.** Anything else closes the volume with `cryptsetup close` and one line on the console and in
+  dmesg: another cipher and another target type by name, a table with a gap, an empty one, one that is too long
+  and one that cannot be read. A volume that will not close is reported, and the boot is refused all the same.
+- **kybernet asks the kernel**, with device-mapper's own ioctl, and not `dmsetup` or `cryptsetup status`. A board
+  needs no further tool, and there is no output format that could change.
+- **The volume's key cannot reach a log.** dm-crypt's table holds the key itself when cryptsetup did not load it
+  through the kernel's keyring. kybernet clears its copy before it logs anything, has the kernel wipe its own, and
+  keeps only the name it refuses.
+- **PCR 15 is capped as before, and first.** The cap follows the unlock at once, whatever the volume turns out
+  to be. The volume is judged before the cap's result is, so a cap that failed does not leave an unaccepted volume
+  open.
+- ⚠ **It does not authenticate the volume's header.** The check says that the open volume is encrypted with an
+  accepted cipher. It does not say that it is the volume the board was set up with. The header still lies on the
+  disk, where whoever can write to the disk can change it. Keeping it on the verified root is on the roadmap.
+
+### Changed
+
+- **`edge boot: PCR 15 capped` is logged whenever the cap has landed**, after a failed unlock too. Until now it
+  showed only when everything had succeeded.
+- **A cap that failed is always reported**, on the console and in dmesg, whatever became of the unlock:
+  `edge boot: PCR 15 could NOT be capped, the key could be unsealed again`. Until now a refused unlock hid it.
+- **A failed unlock leaves no volume open.** A cryptsetup that is killed at its time limit can have opened the volume
+  by then. That volume stayed open, for the emergency shell or for the services of a board booted with
+  `kybernet.edge=permissive`. kybernet closes it now, whatever its cipher, and the refusal says that cryptsetup had
+  opened it. A mapping of that name that was there before the unlock is left alone, as before.
+
+### Tests and gates
+
+- **The TPM board of both boot gates makes three more boots**, eight now. The normal board must still open its volume.
+  - One has a volume made with `--cipher aes-cbc-essiv:sha256` and its token enrolled like the other's, so the TPM
+    releases the key and cryptsetup opens the volume. The boot must be refused with that cipher's name, and nothing
+    else of the table may show in the log. The board has an emergency credential. The gate types the password, and a
+    probe that runs as the emergency shell must find no mapping, neither in `/dev/mapper` nor in the kernel's list,
+    and PCR 15 capped.
+  - In the next, `cryptsetup open` opens the volume and fails, the close closes it and fails, and the cap fails. The
+    log must say all three. The boot is permissive, so its services run: they must find no mapping, and PCR 15 not
+    capped.
+  - In the last, only the cap fails, after a good unlock. That alone must refuse the boot.
+  - The first two also read the kernel's log. The refused volume with its reason, the failed cap, the volume that could
+    not be closed and the refusal itself must be in dmesg, and not only on the console.
+  - Seventeen changes to the code, each built on its own, turn that pass red on both arches: (1) no look at the table,
+    (2) the refused volume left open, (3) the look before the cap, with no cap after a refusal, (4) a refusal that is
+    logged and not enforced, (5) more of the table logged, (6) every cipher accepted, (7) none accepted, (8) the
+    device's size read wrong, (9) a failed cap not reported, (10) the volume of a failed unlock left open, (11) a
+    failed cap that the decision overlooks, (12) one that its caller overlooks, (13) the refused volume, (14) the
+    failed cap and (15) the volume that could not be closed missing from dmesg, (16) the first and (17) the last of
+    these missing from the console.
+  - The pass ran 20 times on x86_64 and 10 times on aarch64 without a failure.
+  - The x86_64 pass works on its own copy of the board that `build-initramfs.sh` stages, so a run that is stopped in the
+    middle leaves that board as it was.
+- **69 unit assertions.** Five of the tables they use were printed by Linux for volumes that cryptsetup had made: both
+  accepted ciphers, 4096-byte sectors, `aes-cbc-essiv:sha256` and `--integrity`. A sixth, half of it linear, was loaded
+  with dmsetup, and for that one the test also holds the targets as the kernel answered them, byte for byte. The test
+  makes up the others: a second target with another cipher, gaps, an empty table, one that did not fit the buffer,
+  answers that contradict themselves, names that are nearly an accepted one, and names with unprintable bytes. The rest
+  hold what the kernel is asked for, that the answer is cleared, and the order of the decisions.
+- **The code that reads the kernel's answer was given 3,000,000 damaged answers on x86_64 and 200,000 on aarch64**, laid
+  so that a read past the end faults. None did. In a virtual machine it gave the right verdict on ten kinds of real
+  mapping, a volume with adiantum among them. No gate boots a board with adiantum: their normal one has an
+  `aes-xts-plain64` volume.
+
+### Binary
+
+| | 1.13.0 | 1.13.1 |
+|---|---:|---:|
+| kybernet x86_64 | 565,816 | **570,944** |
+| kybernet aarch64 | 1,802,792 | **1,803,824** |
+
+`agnos-init` is byte for byte 1.13.0's on both. The buffer for the kernel's answer is 4,096 B of memory, not of file.
+
 ## [1.13.0] — 2026-12-26
 
 **A minimal board gives you a shell.** argonaut's own BOOT_MINIMAL services, daimon and the console

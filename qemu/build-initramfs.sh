@@ -1291,10 +1291,18 @@ _tpm_board_build() {
     _tpm_add_module tpm_tis || return 1
     _tpm_add_module dm-crypt || return 1
     _tpm_add_module dm-verity || return 1
+    # By name, for the volume with a cipher kybernet refuses: dm-crypt asks the crypto API
+    # for essiv(cbc(aes),sha256), which would need a modprobe, and modules.dep does not say.
+    _tpm_add_module cbc || return 1
+    _tpm_add_module essiv || return 1
     local pre="${PROJECT_DIR}/build/preinit-fixture"
     (cd "$PROJECT_DIR" && cyrius build qemu/preinit-fixture.cyr "$pre" >/dev/null) \
         || { echo "qemu/preinit-fixture.cyr does not build" > "${TPM_BOARD}/why"; return 1; }
     cp "$pre" "${TPM_STAGE}/kyb-preinit"; chmod +x "${TPM_STAGE}/kyb-preinit"
+    # The emergency shell is the probe the auth images have.
+    rm -f "${TPM_STAGE}/usr/bin/agnoshi"
+    cp "$SVC_BIN" "${TPM_STAGE}/usr/bin/agnoshi"
+    chmod 755 "${TPM_STAGE}/usr/bin/agnoshi"
 
     # Two roots with valid hash trees: the board's own, and an attacker's.
     _tpm_make_root "${TPM_BOARD}/tree" "${TPM_BOARD}/data.img" "KYB-VERIFIED-ROOT" || return 1

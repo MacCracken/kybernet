@@ -6,6 +6,17 @@
 
 ## Version
 
+**1.13.1**: an edge board looks at how its data volume is encrypted. `cryptsetup open`
+exits 0 whatever cipher the volume's header names, so after it kybernet asks the kernel for the volume's
+active device-mapper table. All of the volume has to be dm-crypt with `aes-xts-plain64` or
+`xchacha20,aes-adiantum-plain64`. Any other is closed again, named on the console and in dmesg, and the boot
+is refused as for a failed unlock. No config key adds a cipher. The volume's header itself is not
+authenticated (SECURITY.md, roadmap). A failed unlock leaves no volume open, and a failed cap of PCR 15 is
+reported whatever became of the unlock. Both TPM boards make three more boots: a volume with
+`aes-cbc-essiv:sha256`, a `cryptsetup` and a cap that both fail, and a cap that fails after a good unlock.
+Suite 1248 / 1243. Harness 304, aarch64 boot gate 365. PID 1 is 5,128 B larger on x86_64 and 1,032 B on
+aarch64.
+
 **1.13.0**: a minimal board gives you a shell. argonaut 1.21.0 runs agnos-init on a BOOT_MINIMAL board
 before agnoshi, agnos-init grants `/dev/console` to group 1000, and kybernet raises `lo` at phase 3c,
 without which daimon's ready check on 127.0.0.1 failed and the board opened the emergency shell. Both
@@ -260,7 +271,7 @@ What 6.7.19–6.7.24 changed that kybernet can see:
 - Builds warn about 16 duplicate functions, all sigil's with the same bodies (24 at 6.7.18), the
   `ResourceLimits` twin and the `patra` fold notice, and note that sigil 3.14.9 and 3.14.10, which
   libro and argonaut pin, are not used.
-- kybernet has 4,367 unreachable fns on x86_64 and agnos-init 5,549.
+- kybernet has 4,366 unreachable fns on x86_64 and agnos-init 5,549.
 
 What 6.7.10–6.7.18 changed that kybernet can see:
 
@@ -378,14 +389,15 @@ both 1.16.6 at 6.7.18, and the warning still fires.
 
 | Arch | Bytes | `e_machine` |
 |---|---|---|
-| x86_64 (`CYRIUS_DCE=1`) | 565,816 | `0x3e` |
-| aarch64 (`CYRIUS_DCE=1`) | 1,802,792 | `0xb7` |
+| x86_64 (`CYRIUS_DCE=1`) | 570,944 | `0x3e` |
+| aarch64 (`CYRIUS_DCE=1`) | 1,803,824 | `0xb7` |
 | agnos-init x86_64 (`CYRIUS_DCE=1`) | 71,672 | `0x3e` |
 | agnos-init aarch64 (`CYRIUS_DCE=1`) | 1,640,432 | `0xb7` |
 
-1.12.0 was 1,143,360 / 2,736,272 / 570,288 / 2,593,408 B. On x86_64 kybernet's data segment is 32,912 B
-in the file, from 508,128, most of which was Unicode tables nothing read, and its code 529,120 B, from
-633,600. The sibling-free reproduction gives the same four binaries and the same lock.
+1.13.0 is 565,816 / 1,802,792 B and the same two agnos-init. 1.12.0 was 1,143,360 / 2,736,272 / 570,288 /
+2,593,408 B, most of the difference being Unicode tables nothing read. On x86_64 kybernet's data segment is
+33,944 B in the file (1.13.0: 32,912) and its code 533,096 B (529,120). The sibling-free reproduction gives
+the same four binaries and the same lock.
 
 ⚠ Binary layout is a benchmark input. `strlen(52 chars)` moved +42% at the 1.8.0 bump and −37% at
 1.8.1 by its literal's alignment; since 1.9.0 it reads an aligned copy and is gated. `is_mounted` is
@@ -398,16 +410,16 @@ the build; that is standing rule 32.
 
 | Gate | Count | Enforcement |
 |---|---|---|
-| `cyrius test src/test.cyr` | **1179** assertions | floor read from CLAUDE.md; a shrinking suite fails |
-| `bash scripts/aarch64-exec-gate.sh` | **1174** assertions + 5 syscall probes | executes aarch64 under `qemu-user`; its own declared floor |
-| `bash qemu/boot-test-aarch64.sh` | **331** properties, 10 passes, 40 services, the TPM board's five boots | boots `kybernet-aarch64` as PID 1 (TCG), entropy-starved; needs host `veritysetup`, and swtpm for pass 7 |
-| `bash qemu/boot-test.sh` | **273** properties, 10 passes, the TPM board's five boots among them | `HARNESS_STRICT=1` in CI makes a skip a failure, a missing swtpm included |
+| `cyrius test src/test.cyr` | **1248** assertions | floor read from CLAUDE.md; a shrinking suite fails |
+| `bash scripts/aarch64-exec-gate.sh` | **1243** assertions + 5 syscall probes | executes aarch64 under `qemu-user`; its own declared floor |
+| `bash qemu/boot-test-aarch64.sh` | **365** properties, 10 passes, 40 services, the TPM board's eight boots | boots `kybernet-aarch64` as PID 1 (TCG), entropy-starved; needs host `veritysetup`, and swtpm for pass 7 |
+| `bash qemu/boot-test.sh` | **304** properties, 10 passes, the TPM board's eight boots among them | `HARNESS_STRICT=1` in CI makes a skip a failure, a missing swtpm included |
 | `bash scripts/verify-lock.sh` | 2 halves, 5 commit pins | the committed lock (HEAD's, not the working tree's) vs a fresh resolve |
 | `bash scripts/bench-history.sh` | **56** benchmarks (1 reported-not-gated) | ≥15% flag against history, decided by a same-machine A/B against the previous tag; `LAYOUT_SENSITIVE` names the one exempt benchmark, `is_mounted` |
 | `cyrius lint` | 0 warnings, **0 untracked deferrals** | HARD GATE, both halves |
 | `cyrius fmt --check` | clean | non-mutating; never `diff <(cyrius fmt …)` |
 
-⚠ **1179 and 1174 are both correct, and neither floor gates the other.** Six assertions are
+⚠ **1248 and 1243 are both correct, and neither floor gates the other.** Six assertions are
 x86-only (`BS_OPEN`/`BS_STAT`/`BS_LSTAT`/`BS_PIPE`/`BS_POLL`/`BS_NANOSLEEP`) and one is
 aarch64-only (`BS_PPOLL`). Both floors are declared in CLAUDE.md and must be bumped
 together. **Do not pad the short arch to equalise them.**
@@ -443,15 +455,16 @@ stricter bar on the next sweep.**
 
 ## In flight
 
-Nothing beyond 1.13.0. Its tag was first set on 30da5a513, where the release run stopped in the aarch64
-boot gate, so that commit was never published. The number stays, and the tag moves to the commit with the
-repair. Every dep it pins is tagged and on the remote.
+Nothing beyond 1.13.1, which moves no dep and no pin. Every dep it pins is tagged and on the remote.
+
+1.13.0's tag was first set on 30da5a513, where the release run stopped in the aarch64 boot gate, so that
+commit was never published. The number stayed, and the tag moved to the commit with the repair.
 
 ## Next
 
-**No release is numbered after 1.13.0.** All 10 open items in [roadmap.md](roadmap.md) are Gated, each
-with its gate named. 1.13.0 closed three: the Unicode tables, the entropy wait and the minimal
-board's console shell.
+**No release is numbered after 1.13.1.** All 11 open items in [roadmap.md](roadmap.md) are Gated, each
+with its gate named. The newest is the data volume's header on the verified root. 1.13.0 closed three: the
+Unicode tables, the entropy wait and the minimal board's console shell.
 
 ## Release order (cross-repo)
 

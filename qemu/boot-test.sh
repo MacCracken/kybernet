@@ -235,11 +235,13 @@ echo ""
 LOG=$(mktemp /tmp/kybernet-harness.XXXXXX.log)
 # The log of the boot that is timed, which is another one: see the boot-time budget.
 TIMED_LOG="${LOG}.timed"
-trap "rm -f $LOG $TIMED_LOG" EXIT
+# The TPM pass's folder in /tmp, which holds a whole board: a run that is stopped there
+# must not leave it.
+TW=""
 # KEEP_LOG=1 preserves the raw serial capture. The display pipeline below
 # only shows `kybernet:` lines, so anything a SERVICE writes to the console
 # (see the confinement gate) is in the log but not on screen.
-[ -n "${KEEP_LOG:-}" ] && trap - EXIT
+trap '[ -z "$TW" ] || rm -rf "$TW"; [ -n "${KEEP_LOG:-}" ] || rm -f "$LOG" "$TIMED_LOG"' EXIT
 
 START_NS=$(date +%s%N)
 BOOT_RC=0
@@ -1935,6 +1937,14 @@ _session_gate "no password" "${SCRIPT_DIR}/initramfs-session-open.cpio.gz" \
 #   - the board's own root must attest, open, mount read-only, measure, unlock and cap,
 #     and after the cap a second unseal must be refused, from inside, as an attacker's
 #     shell would try it;
+#   - the same board with its data volume made with another cipher, aes-cbc-essiv:sha256,
+#     and its token enrolled the same way, must be refused by that cipher's name. Its
+#     emergency shell must find no mapping, and PCR 15 capped;
+#   - a cryptsetup that fails once it has opened the volume must leave no volume open, and
+#     a cap and a close that fail in the same boot must be reported beside that refusal;
+#   - a cap that fails after a good unlock must be refused for that alone;
+#   - what kybernet says about these must be in dmesg too, which on a headless board is all
+#     that an operator still has;
 #   - a swapped root, valid against its own hash, must get no key;
 #   - the board's own hash over a corrupted root must get no key either, because
 #     what is measured is the pinned hash, so only refusing an unverified root stops it;
@@ -1984,12 +1994,31 @@ else
     # on some boots and not others, depending on the config, and the board then ran on
     # its image's own config. A whole archive per boot costs seconds and has no such
     # case, and _tpm_unpacked still checks every boot.
-    TPM_STAGE_DIR="${SCRIPT_DIR}/initramfs-tpm"
+    #
+    # ⚠ IT IS PACKED FROM THIS RUN'S OWN COPY. Every boot changes the config in it, and two
+    # of them the tools. A run that is stopped before it has put them back would leave a
+    # board with the wrong tools to every later run, and nothing would build it again.
+    TPM_STAGE_DIR="${TW}/stage"
+    cp -a "${SCRIPT_DIR}/initramfs-tpm" "$TPM_STAGE_DIR"
     _tpm_initrd() {
         cp "$1" "${TPM_STAGE_DIR}/etc/kybernet/config.json"
         ( cd "$TPM_STAGE_DIR" && find . | cpio -o -H newc 2>/dev/null | gzip -1 ) > "${TW}/boot.cpio.gz"
     }
-    # One boot on the swtpm. $1 data image, $2 hash image, $3 extra cmdline, $4 its name.
+    # The probe in the place of the board's tools $@, each with the real one beside it
+    # (qemu/svc-fixture.cyr), and the real ones back.
+    _tpm_standin() {
+        local t
+        for t in "$@"; do
+            mv "${TPM_STAGE_DIR}${t}" "${TPM_STAGE_DIR}${t}.real"
+            cp "${TPM_STAGE_DIR}${FX}" "${TPM_STAGE_DIR}${t}"
+        done
+    }
+    _tpm_real() {
+        local t
+        for t in "$@"; do mv -f "${TPM_STAGE_DIR}${t}.real" "${TPM_STAGE_DIR}${t}"; done
+    }
+    # One boot on the swtpm. $1 data image, $2 hash image, $3 extra cmdline, $4 its name,
+    # then STRING LINE pairs to type (console.sh). TPM_VOL is the data volume's image.
     # Prints the console; returns 1 when the boot ran into its ceiling.
     #
     # ⚠ 1 GiB, NOT THE 512 MiB EVERY OTHER PASS BOOTS. This board unpacks to 48 MB
@@ -2008,14 +2037,14 @@ else
             echo "  FAIL: [env] swtpm did not start, so this boot has no TPM:" >&2
             tail -3 "${TW}/swtpm.log" 2>/dev/null | sed 's/^/        /' >&2 || true
         fi
-        timeout "$TIMEOUT" qemu-system-x86_64 -kernel "$KERNEL" -initrd "${TW}/boot.cpio.gz" \
+        console_boot "$4" "${TW}/boot.log" "$TIMEOUT" "${@:5}" -- \
+            qemu-system-x86_64 -kernel "$KERNEL" -initrd "${TW}/boot.cpio.gz" \
             -append "console=ttyS0 panic=5 rdinit=/kyb-preinit kybernet.harness=1 loglevel=3 $3" \
             -chardev "socket,id=chrtpm,path=${TW}/q.ctrl" -tpmdev emulator,id=tpm0,chardev=chrtpm \
             -device tpm-tis,tpmdev=tpm0 \
             -drive "file=$1,if=virtio,format=raw" -drive "file=$2,if=virtio,format=raw" \
-            -drive "file=${TW}/luks.img,if=virtio,format=raw" \
-            $ACCEL_FLAGS -m 1024M -nographic -no-reboot -serial mon:stdio < /dev/null > "${TW}/boot.log" 2>&1 \
-            || boot_ended "$?" "$4" "$TIMEOUT" "${TW}/boot.log" || hung=1
+            -drive "file=${TPM_VOL},if=virtio,format=raw" \
+            $ACCEL_FLAGS -m 1024M -nographic -no-reboot -monitor none -serial stdio || hung=1
         cat -v "${TW}/boot.log" | tr '\r' '\n'
         # Waited for, not only killed: it holds a lock on the state directory, and one that
         # starts there before it has gone ends at once with "Could not lock access" (1.13.0).
@@ -2023,13 +2052,14 @@ else
         wait "$tpm" 2>/dev/null || true
         return "$hung"
     }
-    # $1 file, $2 root hash, $3 readonly, $4 luks, $5 extra edge keys, $6 services
+    # $1 file, $2 root hash, $3 readonly, $4 luks, $5 extra edge keys, $6 services, $7
+    # further keys beside `edge`
     _tpm_cfg() {
         cat > "$1" << TPMCFG
 {
   "boot_mode": "edge",
   "verify_boot": true,
-  "shutdown_timeout_ms": 400,
+  "shutdown_timeout_ms": 400,${7:-}
   "edge": {
     "readonly_rootfs": $3,
     "luks_enabled": $4,
@@ -2052,10 +2082,16 @@ TPMCFG
     _tpm_ok=1
     mkdir -p "${TW}/state"
     swtpm_setup --tpm2 --tpmstate "${TW}/state" > "${TW}/setup.log" 2>&1 || _tpm_ok=0
-    truncate -s 32M "${TW}/luks.img"
     printf 'kyb-bootstrap' > "${TW}/pw"; chmod 600 "${TW}/pw"
-    cryptsetup luksFormat --type luks2 --batch-mode --key-file "${TW}/pw" --pbkdf pbkdf2 \
-        --pbkdf-force-iterations 1000 "${TW}/luks.img" > "${TW}/luks.log" 2>&1 || _tpm_ok=0
+    # A data volume. $1 its image, then any further luksFormat arguments.
+    _tpm_volume() {
+        truncate -s 32M "$1"
+        cryptsetup luksFormat --type luks2 --batch-mode --key-file "${TW}/pw" --pbkdf pbkdf2 \
+            --pbkdf-force-iterations 1000 "${@:2}" "$1" >> "${TW}/luks.log" 2>&1 || _tpm_ok=0
+    }
+    TPM_VOL="${TW}/luks.img"
+    _tpm_volume "$TPM_VOL"
+    _tpm_volume "${TW}/luks-cbc.img" --cipher aes-cbc-essiv:sha256
     if [ "$_tpm_ok" != 1 ]; then
         echo "  FAIL: the TPM board could not be prepared: swtpm_setup or luksFormat failed"
         cat "${TW}/setup.log" "${TW}/luks.log" 2>/dev/null | tail -4 | sed 's/^/        /' || true
@@ -2080,29 +2116,45 @@ TPMCFG
             P15=$(_extend "$Z" "$MEAS")
             CAP=$(printf '%s' "kybernet: data volume unlocked" | sha256sum | cut -c1-64)
             P15CAP=$(_extend "$P15" "$CAP")
-            # 2. Enrol the token on the host, to PCR 7 + the PCR 15 this root measures.
-            rm -f "${TW}/e.sock" "${TW}/e.sock.ctrl"
-            swtpm socket --tpm2 --tpmstate "dir=${TW}/state" --server "type=unixio,path=${TW}/e.sock" \
-                --ctrl "type=unixio,path=${TW}/e.sock.ctrl" --flags startup-clear > "${TW}/swtpm-e.log" 2>&1 &
-            tpm=$!
-            i=0; while [ ! -S "${TW}/e.sock" ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
-            ENR=$(systemd-cryptenroll "--tpm2-device=swtpm:path=${TW}/e.sock" "--unlock-key-file=${TW}/pw" \
-                "--tpm2-pcrs=7:sha256=${P7}+15:sha256=${P15}" "${TW}/luks.img" 2>&1 || true)
-            kill "$tpm" 2>/dev/null || true
-            wait "$tpm" 2>/dev/null || true
-            if grep -aqF "New TPM2 token enrolled" <<< "$ENR"; then
-                echo "  OK: [tpm enrol] New TPM2 token enrolled"
-            else
-                echo "  FAIL: [tpm enrol] systemd-cryptenroll enrolled no token (the host side, not kybernet):"
-                { echo "$ENR"; cat "${TW}/swtpm-e.log" 2>/dev/null; } | tail -4 | sed 's/^/        /' || true
-                fail=1
-            fi
+            # 2. Enrol a token on the host, to PCR 7 + the PCR 15 this root measures, in the
+            # volume image $1. $2 is the check's name.
+            _tpm_enrol() {
+                rm -f "${TW}/e.sock" "${TW}/e.sock.ctrl"
+                swtpm socket --tpm2 --tpmstate "dir=${TW}/state" --server "type=unixio,path=${TW}/e.sock" \
+                    --ctrl "type=unixio,path=${TW}/e.sock.ctrl" --flags startup-clear > "${TW}/swtpm-e.log" 2>&1 &
+                tpm=$!
+                i=0; while [ ! -S "${TW}/e.sock" ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+                ENR=$(systemd-cryptenroll "--tpm2-device=swtpm:path=${TW}/e.sock" "--unlock-key-file=${TW}/pw" \
+                    "--tpm2-pcrs=7:sha256=${P7}+15:sha256=${P15}" "$1" 2>&1 || true)
+                kill "$tpm" 2>/dev/null || true
+                wait "$tpm" 2>/dev/null || true
+                if grep -aqF "New TPM2 token enrolled" <<< "$ENR"; then
+                    echo "  OK: [$2] New TPM2 token enrolled"
+                else
+                    echo "  FAIL: [$2] systemd-cryptenroll enrolled no token (the host side, not kybernet):"
+                    { echo "$ENR"; cat "${TW}/swtpm-e.log" 2>/dev/null; } | tail -4 | sed 's/^/        /' || true
+                    fail=1
+                fi
+            }
+            _tpm_enrol "$TPM_VOL" "tpm enrol"
+            _tpm_enrol "${TW}/luks-cbc.img" "tpm enrol, cbc"
+            # PCR 15 as the boot $1 read it, in the console $2, has to be $3, which is $4.
+            _tpm_pcr15() {
+                local got
+                got=$(sed -n 's/.*READ-\/sys\/class\/tpm\/tpm0\/pcr-sha256\/15=\([0-9A-Fa-f]\{64\}\).*/\1/p' <<< "$2" | head -1 | _lower)
+                if [ "$got" = "$3" ]; then
+                    echo "  OK: [$1] PCR 15 is $4: ${got}"
+                else
+                    echo "  FAIL: [$1] PCR 15 is '${got}', expected $4: $3"
+                    fail=1
+                fi
+            }
 
             # 3. The board's own root.
             SV="$(_svc kyb-read-root "$FX" '"read", "/verified/hello.txt"' ',')"
             SV="${SV}$(_svc kyb-ro-write "$FX" '"write", "/verified/kyb-write", "x"' ',')"
             SV="${SV}$(_svc kyb-pcr15 "$FX" '"read", "/sys/class/tpm/tpm0/pcr-sha256/15"' ',')"
-            SV="${SV}$(_svc kyb-mapper "$FX" '"stat", "/dev/mapper/agnos-data", "/dev/mapper/verified-root"' ',')"
+            SV="${SV}$(_svc kyb-mapper "$FX" '"stat", "/dev/mapper/agnos-data", "/dev/mapper/verified-root", "/sys/block/dm-1"' ',')"
             SV="${SV}$(_svc kyb-cap-check "$CS" '"open", "--test-passphrase", "--type", "luks2", "--token-only", "--token-id", "0", "--tries", "1", "--", "/dev/vdc"' '')"
             _tpm_cfg "${TW}/c.json" "$RH" true true ", \"tpm_attestation\": true, \"pcr_bindings\": \"7\", \"expected_pcrs\": [\"${P7}\"], \"root_mount\": \"/verified\"" "$SV"
             _tpm_initrd "${TW}/c.json"
@@ -2119,17 +2171,79 @@ TPMCFG
             _tpm_has "tpm board" "READ-/verified/hello.txt=KYB-VERIFIED-ROOT" "$T2"
             _tpm_has "tpm board" "FAILED to start: kyb-ro-write" "$T2"
             _tpm_has "tpm board" "ST[kyb-mapper]-STAT-/dev/mapper/agnos-data=other" "$T2"
-            GOT15=$(sed -n 's/.*READ-\/sys\/class\/tpm\/tpm0\/pcr-sha256\/15=\([0-9A-Fa-f]\{64\}\).*/\1/p' <<< "$T2" | head -1 | _lower)
-            if [ "$GOT15" = "$P15CAP" ]; then
-                echo "  OK: [tpm board] PCR 15 is the enrolled value extended by the cap: ${GOT15}"
-            else
-                echo "  FAIL: [tpm board] PCR 15 is '${GOT15}', expected the cap over the enrolled ${P15}: ${P15CAP}"
-                fail=1
-            fi
+            _tpm_has "tpm board" "ST[kyb-mapper]-STAT-/sys/block/dm-1=link" "$T2"
+            _tpm_pcr15 "tpm board" "$T2" "$P15CAP" "the enrolled value extended by the cap"
             _tpm_has "tpm board" "FAILED to start: kyb-cap-check" "$T2"
             _tpm_lacks "tpm board" "completed (oneshot): kyb-cap-check" "$T2"
 
-            # 4. A swapped root, valid against its own hash: no key.
+            # 4. The same board, but its volume was made with a cipher kybernet does not
+            # accept. The TPM releases the key and cryptsetup opens the volume, so only the
+            # look at its table can refuse it. The board has an emergency credential: its
+            # shell reports what the refusal left, and with no root mounted the volume
+            # would be the first device-mapper device.
+            _tpm_cfg "${TW}/c.json" "$RH" true true "" "" "
+  \"emergency_password_hash\": \"$(printf 'hunter2' | sha256sum | cut -c1-64)\","
+            _tpm_initrd "${TW}/c.json"
+            TC=$(TPM_VOL="${TW}/luks-cbc.img"
+                _tpm_boot "${TB}/data.img" "${TB}/hash.img" "" "tpm cipher" 'Password: ' 'hunter2') || fail=1
+            _assert_no_panic "$TC" "tpm cipher"
+            _tpm_unpacked "tpm cipher" "$TC"
+            _tpm_has "tpm cipher" "PREINIT-OK" "$TC"
+            _tpm_has "tpm cipher" "verified root measured into PCR 15" "$TC"
+            _tpm_has "tpm cipher" "kybernet: edge boot: data volume refused, its cipher is not accepted: aes-cbc-essiv:sha256" "$TC"
+            _tpm_lacks "tpm cipher" ":logon:" "$TC"
+            _tpm_has "tpm cipher" "FATAL: LUKS unlock FAILED - the data volume's encryption was not accepted" "$TC"
+            _tpm_has "tpm cipher" "ST[emergency-shell]-DMESG=edge boot: data volume refused, its cipher is not accepted: aes-cbc-essiv:sha256" "$TC"
+            _tpm_has "tpm cipher" "ST[emergency-shell]-DMESG=edge-boot REFUSED: the data volume's encryption was not accepted" "$TC"
+            _tpm_lacks "tpm cipher" "could NOT be closed" "$TC"
+            _tpm_lacks "tpm cipher" "data volume unlocked" "$TC"
+            _tpm_has "tpm cipher" "ST[emergency-shell]-STAT-/dev/mapper/agnos-data=absent" "$TC"
+            _tpm_has "tpm cipher" "ST[emergency-shell]-STAT-/sys/block/dm-0=absent" "$TC"
+            _tpm_pcr15 "tpm cipher" "$TC" "$P15CAP" "the enrolled value extended by the cap"
+            _tpm_has "tpm cipher" "ST[emergency-shell]-DONE=1" "$TC"
+            _tpm_has "tpm cipher" "refusing to continue boot without edge prerequisites" "$TC"
+
+            # 5. The same board with two tools that fail (qemu/svc-fixture.cyr): cryptsetup,
+            # which opens the volume and closes it again but exits 1 each time, and the cap.
+            # The volume's cipher is an accepted one, so only the failed unlock closes it. The
+            # boot is permissive, so it goes on, and its services see what was left.
+            _tpm_standin "$CS" /usr/bin/tpm2_pcrextend
+            SV="$(_svc kyb-pcr15 "$FX" '"read", "/sys/class/tpm/tpm0/pcr-sha256/15"' ',')"
+            SV="${SV}$(_svc kyb-mapper "$FX" '"stat", "/dev/mapper/agnos-data", "/sys/block/dm-0"' ',')"
+            SV="${SV}$(_svc kyb-dmesg "$FX" '"dmesg", "edge"' '')"
+            _tpm_cfg "${TW}/c.json" "$RH" true true "" "$SV"
+            _tpm_initrd "${TW}/c.json"
+            TF=$(_tpm_boot "${TB}/data.img" "${TB}/hash.img" "kybernet.edge=permissive" "tpm faults") || fail=1
+            _tpm_real "$CS"
+            _assert_no_panic "$TF" "tpm faults"
+            _tpm_unpacked "tpm faults" "$TF"
+            _tpm_has "tpm faults" "PREINIT-OK" "$TF"
+            _tpm_has "tpm faults" "PCR 15 could NOT be capped, the key could be unsealed again, exit 1" "$TF"
+            _tpm_has "tpm faults" "edge boot: the data volume could NOT be closed, exit 1" "$TF"
+            _tpm_has "tpm faults" "FATAL: LUKS unlock FAILED - cryptsetup opened the data volume, then failed or ran out of time" "$TF"
+            _tpm_has "tpm faults" "ST[kyb-dmesg]-DMESG=kybernet: edge boot: PCR 15 could NOT be capped, the key could be unsealed again" "$TF"
+            _tpm_has "tpm faults" "ST[kyb-dmesg]-DMESG=kybernet: edge boot: the data volume could NOT be closed" "$TF"
+            _tpm_has "tpm faults" "ST[kyb-dmesg]-DMESG=edge-boot REFUSED: cryptsetup opened the data volume, then failed or ran out of time" "$TF"
+            _tpm_has "tpm faults" "ST[kyb-mapper]-STAT-/dev/mapper/agnos-data=absent" "$TF"
+            _tpm_has "tpm faults" "ST[kyb-mapper]-STAT-/sys/block/dm-0=absent" "$TF"
+            _tpm_pcr15 "tpm faults" "$TF" "$P15" "the enrolled value, not capped"
+
+            # 6. Only the cap fails, by its stand-in from boot 5. The TPM releases the key and
+            # the volume is an accepted one, so nothing else can refuse this boot, which is
+            # not permissive.
+            _tpm_cfg "${TW}/c.json" "$RH" true true "" ""
+            _tpm_initrd "${TW}/c.json"
+            TU=$(_tpm_boot "${TB}/data.img" "${TB}/hash.img" "" "tpm uncapped") || fail=1
+            _tpm_real /usr/bin/tpm2_pcrextend
+            _assert_no_panic "$TU" "tpm uncapped"
+            _tpm_unpacked "tpm uncapped" "$TU"
+            _tpm_has "tpm uncapped" "PREINIT-OK" "$TU"
+            _tpm_has "tpm uncapped" "verified root measured into PCR 15" "$TU"
+            _tpm_has "tpm uncapped" "FATAL: PCR 15 could not be capped after the unlock" "$TU"
+            _tpm_has "tpm uncapped" "refusing to continue boot without edge prerequisites" "$TU"
+            _tpm_lacks "tpm uncapped" "data volume unlocked" "$TU"
+
+            # 7. A swapped root, valid against its own hash: no key.
             _tpm_cfg "${TW}/c.json" "$RH2" true true "" ""
             _tpm_initrd "${TW}/c.json"
             T3=$(_tpm_boot "${TB}/data2.img" "${TB}/hash2.img" "" "tpm swap") || fail=1
@@ -2142,7 +2256,7 @@ TPMCFG
             _tpm_has "tpm swap" "refusing to continue boot without edge prerequisites" "$T3"
             _tpm_lacks "tpm swap" "data volume unlocked" "$T3"
 
-            # 5. The board's own hash over a corrupted root. kybernet measures the hash
+            # 8. The board's own hash over a corrupted root. kybernet measures the hash
             # the config pins, not the disk, so this root would measure to the enrolled
             # PCR 15 and get the key: only the refusal of an unverified root stops it.
             _tpm_cfg "${TW}/c.json" "$RH" false true "" ""
@@ -2156,7 +2270,7 @@ TPMCFG
             _tpm_lacks "tpm unverified" "data volume unlocked" "$T5"
         fi
 
-        # 6. A corrupted root, allowed on: EIO from the bad block only.
+        # 9. A corrupted root, allowed on: EIO from the bad block only.
         SV="$(_svc kyb-read-root "$FX" '"read", "/verified/hello.txt"' ',')"
         SV="${SV}$(_svc kyb-read-other "$FX" '"read", "/verified/other.txt"' '')"
         _tpm_cfg "${TW}/c.json" "$RH" false false ", \"root_mount\": \"/verified\"" "$SV"

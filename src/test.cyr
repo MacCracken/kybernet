@@ -2984,6 +2984,250 @@ fn test_edge_measure_and_mount_keys() {
     return 0;
 }
 
+# What the opened data volume is encrypted with. These tables were printed by `dmsetup
+# table --showkeys` on Linux 7.0, for volumes that cryptsetup 2.8.4 had formatted and
+# opened. _DM_MIXED was loaded with dmsetup, and its key is the bytes 00 to 1f. The test
+# makes up the others it needs.
+var _DM_PLAIN = "0 98304 crypt aes-xts-plain64 "
+    + ":64:logon:cryptsetup:cdac5fe4-7d40-4788-bcf1-37f7422f780f-d0 0 253:0 32768";
+var _DM_CBC = "0 98304 crypt aes-cbc-essiv:sha256 "
+    + ":32:logon:cryptsetup:e888634a-4b71-430e-b21e-6149ff994dbd-d0 0 253:0 32768";
+var _DM_ADIANTUM = "0 98304 crypt xchacha20,aes-adiantum-plain64 "
+    + ":32:logon:cryptsetup:709b09c2-844a-47ca-9608-07cd404a9c04-d0 0 253:0 32768";
+var _DM_4K = "0 98304 crypt aes-xts-plain64 "
+    + ":64:logon:cryptsetup:675cffe8-4581-4558-a7b3-7b3bc6968c9a-d0 0 253:0 32768 1 sector_size:4096";
+var _DM_INTEGRITY = "0 91184 crypt capi:authenc(hmac(sha256),xts(aes))-plain64 "
+    + ":96:logon:cryptsetup:cdca419a-2d95-4757-abbb-c8720b4cd58d-d0 0 252:0 0 1 integrity:32:aead";
+var _DM_MIXED = "0 2048 crypt aes-xts-plain64 "
+    + "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f 0 253:0 0\n"
+    + "2048 2048 linear 253:0 2048";
+
+# The kernel's answer to DM_TABLE_STATUS for _DM_MIXED: the first 48 bytes of its header, and
+# everything from its first target on. The test leaves the name and the UUID between them zero.
+var _DM_MIXED_HEAD = "040000003200000000000000f301000038010000020000000000000030080000000000000000000000fc000000000000";
+var _DM_MIXED_DATA = "000000000000000000080000000000000000000088000000637279707400000000000000000000006165732d7874732d"
+    + "706c61696e36342030303031303230333034303530363037303830393061306230633064306530663130313131323133"
+    + "3134313531363137313831393161316231633164316531662030203235333a3020300000000000000008000000000000"
+    + "000800000000000000000000c00000006c696e656172000000000000000000003235333a30203230343800";
+
+var _dmt: u8[4096];
+
+fn _dm_next_word(s) {
+    while (load8(s) != 32) { s = s + 1; }
+    return s + 1;
+}
+
+# Lay `text`, a table in dmsetup's form, out in _dmt as the kernel lays out its answer.
+fn _dm_reply(text) {
+    memset(&_dmt, 0, 4096);
+    store32(&_dmt, 4);
+    store32(&_dmt + 4, 50);
+    store32(&_dmt + 16, 312);
+    store32(&_dmt + 28, 0x830);
+    store64(&_dmt + 40, 0xfc00);
+    memcpy(&_dmt + 48, "agnos-data", 10);
+    var at = &_dmt + 312;
+    var end = at;
+    var count = 0;
+    var s = text;
+    while (load8(s) != 0) {
+        store64(at, atoi(s));
+        s = _dm_next_word(s);
+        store64(at + 8, atoi(s));
+        s = _dm_next_word(s);
+        var type = at + 24;
+        while (load8(s) != 32) {
+            store8(type, load8(s));
+            type = type + 1;
+            s = s + 1;
+        }
+        s = s + 1;
+        end = at + 40;
+        while (load8(s) != 0 && load8(s) != 10) {
+            store8(end, load8(s));
+            end = end + 1;
+            s = s + 1;
+        }
+        if (load8(s) == 10) { s = s + 1; }
+        end = end + 1;
+        var next = (end - &_dmt - 312 + 7) / 8 * 8;
+        store32(at + 20, next);
+        at = &_dmt + 312 + next;
+        count = count + 1;
+    }
+    store32(&_dmt + 20, count);
+    store32(&_dmt + 12, end - &_dmt);
+    return 0;
+}
+
+# The verdict on the table `text` of a device of `sectors` sectors.
+fn _dm_says(text, sectors) {
+    _dm_reply(text);
+    return edge_table_check(&_dmt, 4096, sectors);
+}
+
+fn _dm_dirty(p, n) {
+    var dirty = 0;
+    for (var i = 0; i < n; i = i + 1) {
+        if (load8(p + i) != 0) { dirty = dirty + 1; }
+    }
+    return dirty;
+}
+
+fn _dm_reason(v, why) {
+    assert(streq(edge_table_reason(v), _cat2("edge boot: data volume refused, ", why)) == 1, _cat2("reason: ", why));
+    return 0;
+}
+
+fn test_edge_volume_table() {
+    println("--- edge: what the data volume is encrypted with ---");
+    # The layout, from the kernel's own bytes. The tables below are laid out by _dm_reply,
+    # which has to give the same bytes for the same table.
+    var raw[499];
+    memset(&raw, 0, 499);
+    hex_decode_into(_DM_MIXED_HEAD, 96, &raw);
+    hex_decode_into(_DM_MIXED_DATA, 374, &raw + 312);
+    assert_eq(edge_table_check(&raw, 499, 4096), EB_TABLE_TYPE, "table: the kernel's answer, half of it linear");
+    assert(streq(&_eb_found, "linear") == 1, "table: and the type is named");
+    _dm_reply(_DM_MIXED);
+    assert_eq(memeq(&raw, &_dmt, 48), 1, "table: _dm_reply writes the header the kernel wrote");
+    assert_eq(memeq(&raw + 312, &_dmt + 312, 187), 1, "table: and the same targets");
+
+    assert_eq(_dm_says(_DM_PLAIN, 98304), EB_TABLE_OK, "table: luksFormat's default is accepted");
+    assert_eq(load8(&_eb_found), 0, "table: an accepted table names nothing");
+    assert_eq(_dm_says(_DM_4K, 98304), EB_TABLE_OK, "table: so is one with 4096-byte sectors");
+    assert_eq(_dm_says(_DM_ADIANTUM, 98304), EB_TABLE_OK, "table: and adiantum");
+
+    assert_eq(_dm_says(_DM_CBC, 98304), EB_TABLE_CIPHER, "table: another cipher is refused");
+    assert(streq(&_eb_found, "aes-cbc-essiv:sha256") == 1, "table: and named, without what follows it");
+    assert_eq(_dm_says(_DM_INTEGRITY, 91184), EB_TABLE_CIPHER, "table: a volume with --integrity is refused");
+    assert(streq(&_eb_found, "capi:authenc(hmac(sha256),xts(aes))-plain64") == 1,
+      "table: by the name dm-crypt gives it");
+
+    # Several targets, each of which has to pass.
+    var k = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+    var aes = _cat2("crypt aes-xts-plain64 ", k);
+    var two = _cat2(_cat2("0 2048 ", aes), _cat2(" 0 253:0 0\n2048 2048 ", _cat2(aes, " 0 253:0 2048")));
+    assert_eq(_dm_says(two, 4096), EB_TABLE_OK, "table: two accepted targets are accepted");
+    var cbc = _cat2(_cat2("crypt aes-cbc-essiv:sha256 ", k), " 0 253:0 2048");
+    var twocrypt = _cat2(_cat2("0 2048 ", aes), _cat2(" 0 253:0 0\n2048 2048 ", cbc));
+    assert_eq(_dm_says(twocrypt, 4096), EB_TABLE_CIPHER, "table: a second target with another cipher is refused");
+    assert(streq(&_eb_found, "aes-cbc-essiv:sha256") == 1, "table: and it is that one's cipher that is named");
+
+    # Gaps, made up: the kernel answers EINVAL, "Gap in table", to the first two. Those
+    # two have as many sectors as their device, so only where a target starts tells.
+    var gap = _cat2(_cat2("0 2048 ", aes), _cat2(" 0 253:0 0\n4096 2048 ", _cat2(aes, " 0 253:0 2048")));
+    assert_eq(_dm_says(gap, 4096), EB_TABLE_GAP, "table: a gap between two targets is refused");
+    assert_eq(_dm_says(_cat2("8 98304 ", aes), 98304), EB_TABLE_GAP, "table: so is one at the start");
+    assert_eq(_dm_says(_DM_PLAIN, 98312), EB_TABLE_GAP, "table: and one at the end of the device");
+    assert_eq(_dm_says(_DM_PLAIN, 0 - 1), EB_TABLE_GAP, "table: a device whose size is not known is not covered");
+
+    # A mapping with no table yet: what the kernel answers after `dmsetup create --notable`.
+    _dm_reply("");
+    store32(&_dmt + 12, 305);
+    store32(&_dmt + 28, 0x810);
+    assert_eq(edge_table_check(&_dmt, 4096, 0), EB_TABLE_EMPTY, "table: an empty one is refused");
+    # A table that does not fit: for one of 40 accepted targets it answered with these
+    # flags, this size and all 40 as the count.
+    _dm_reply(_DM_PLAIN);
+    store32(&_dmt + 12, 3979);
+    store32(&_dmt + 20, 40);
+    store32(&_dmt + 28, 0x930);
+    assert_eq(edge_table_check(&_dmt, 4096, 98304), EB_TABLE_LONG, "table: one that did not fit is refused");
+
+    # An answer that contradicts itself is not read past its end.
+    _dm_reply(_DM_PLAIN);
+    store32(&_dmt + 20, 2);
+    assert_eq(edge_table_check(&_dmt, 4096, 98304), EB_TABLE_UNREADABLE, "table: fewer targets than it says");
+    _dm_reply(_DM_PLAIN);
+    store32(&_dmt + 12, 4097);
+    assert_eq(edge_table_check(&_dmt, 4096, 98304), EB_TABLE_UNREADABLE, "table: a size past the buffer");
+    _dm_reply(_DM_PLAIN);
+    store32(&_dmt + 16, 304);
+    assert_eq(edge_table_check(&_dmt, 4096, 98304), EB_TABLE_UNREADABLE, "table: targets inside the header");
+    _dm_reply(two);
+    store32(&_dmt + 312 + 20, 0);
+    assert_eq(edge_table_check(&_dmt, 4096, 4096), EB_TABLE_UNREADABLE, "table: a next target that is not further on");
+    _dm_reply(_DM_PLAIN);
+    store32(&_dmt + 12, 312 + 40 + 14);
+    assert_eq(edge_table_check(&_dmt, 4096, 98304), EB_TABLE_CIPHER, "table: a name that is cut off is not completed");
+    assert(streq(&_eb_found, "aes-xts-plain6") == 1, "table: from what lies behind the answer");
+
+    # The type is compared whole, and so is the cipher.
+    assert_eq(_dm_says("0 8 crypt2 aes-xts-plain64 0", 8), EB_TABLE_TYPE, "table: crypt2 is not crypt");
+    assert_eq(_dm_says("0 8 cryp aes-xts-plain64 0", 8), EB_TABLE_TYPE, "table: nor is cryp");
+    assert_eq(edge_cipher_ok("aes-xts-plain64", 15), 1, "cipher: aes-xts-plain64");
+    assert_eq(edge_cipher_ok("aes-xts-plain", 13), 0, "cipher: not its 32-bit form");
+    assert_eq(edge_cipher_ok("aes-xts-plain64be", 17), 0, "cipher: nor a longer name");
+    assert_eq(edge_cipher_ok("AES-XTS-PLAIN64", 15), 0, "cipher: nor another case");
+    assert_eq(edge_cipher_ok("xchacha12,aes-adiantum-plain64", 30), 0, "cipher: nor another one of the same length");
+    assert_eq(edge_cipher_ok("", 0), 0, "cipher: nor no name");
+
+    # A name goes to the console and to dmesg, so it is bounded and printable.
+    assert_eq(_dm_says(_cat2("0 8 crypt a\x1b[2J!\x1f~\x7f\x9b ", k), 8), EB_TABLE_CIPHER,
+      "table: a name with bytes that are not printable");
+    assert(streq(&_eb_found, "a?[2J!?~??") == 1, "table: shows them as question marks");
+    assert_eq(_dm_says(_cat2(_cat2("0 8 crypt ", _rep(97, 90)), " 0"), 8), EB_TABLE_CIPHER,
+      "table: a name of 90 bytes");
+    assert_eq(strlen(&_eb_found), 64, "table: is cut to 64");
+
+    # The answer is cleared to its last byte, whatever it said: it can hold the volume key.
+    _dm_reply(_DM_MIXED);
+    memcpy(&_eb_dm, &_dmt, 4096);
+    store8(&_eb_dm + 4095, 1);
+    assert_eq(_eb_table_judge(0, 4096), EB_TABLE_TYPE, "judge: a refused table");
+    assert_eq(_dm_dirty(&_eb_dm, 4096), 0, "judge: is cleared");
+    _dm_reply(_DM_PLAIN);
+    memcpy(&_eb_dm, &_dmt, 4096);
+    assert_eq(_eb_table_judge(0, 98304), EB_TABLE_OK, "judge: an accepted one");
+    assert_eq(_dm_dirty(&_eb_dm, 4096), 0, "judge: is cleared too");
+    memcpy(&_eb_dm, &_dmt, 4096);
+    assert_eq(_eb_table_judge(0 - 6, 98304), EB_TABLE_UNREADABLE, "judge: an error is not an answer");
+    assert_eq(_dm_dirty(&_eb_dm, 4096), 0, "judge: and what came with it is cleared");
+    var none = str_from("kyb-no-such-volume");
+    assert_eq(edge_table_read(none), EB_TABLE_UNREADABLE, "read: no such mapping is no answer");
+
+    # What the kernel is asked for: the table and not the status, nothing flushed, and its
+    # own copies wiped. A question it did not answer is still in the buffer.
+    assert(_eb_dm_ask(none) != 0, "ask: there is no such mapping");
+    assert_eq(load32(&_eb_dm + 28), 0x8810, "ask: DM_STATUS_TABLE, DM_NOFLUSH and DM_SECURE_DATA");
+    assert_eq(memeq(&_eb_dm + 48, "kyb-no-such-volume", 19), 1, "ask: by its name");
+    assert_eq(_eb_mapped(none), 0, "mapped: no such mapping");
+    assert_eq(_dm_dirty(&_eb_dm, 4096), 0, "mapped: and the buffer is cleared");
+
+    # The decision, for a volume that cannot be looked at and cannot be closed either. The
+    # last line logged is still in klog2's buffer.
+    var unclosed = "kybernet: edge boot: the data volume could NOT be closed, exit ";
+    edge_set_mounts(none, 0, 0);
+    assert_eq(_eb_volume_accepted(), 0, "volume: one that cannot be looked at is refused");
+    assert_eq(memeq(&_logbuf, unclosed, strlen(unclosed)), 1, "volume: and a close that fails is reported");
+    assert_eq(_eb_unlock_judge(0, 0, 0, 1), 4, "unlock: a volume that is not accepted");
+    assert_eq(_eb_unlock_judge(0, 1, 0, 1), 4, "unlock: is refused when the cap failed too");
+    klog("-");
+    assert_eq(_eb_unlock_judge(1, 0, 0, 0), 2, "unlock: a failed one that left no mapping");
+    assert_eq(_eb_unlock_judge(1, 0, 1, 1), 2, "unlock: a failed one, beside a mapping from before");
+    assert_eq(memeq(&_logbuf, unclosed, strlen(unclosed)), 0, "unlock: which is left alone");
+    assert_eq(_eb_unlock_judge(1, 0, 0, 1), 5, "unlock: a failed one that left a mapping behind");
+    assert_eq(memeq(&_logbuf, unclosed, strlen(unclosed)), 1, "unlock: which is closed");
+    edge_reset_devices();
+
+    # The device's size, which the targets have to add up to.
+    var path[64];
+    _eb_size_path(0xfc00, &path);
+    assert(streq(&path, "/sys/dev/block/252:0/size") == 1, "size: the device the kernel answered for");
+    _eb_size_path(0x11032c, &path);
+    assert(streq(&path, "/sys/dev/block/259:300/size") == 1, "size: a major and a minor number past 255");
+    assert_eq(_eb_dev_sectors(0), 0 - 1, "size: no device, no size");
+
+    _dm_reason(EB_TABLE_CIPHER, "its cipher is not accepted: ");
+    _dm_reason(EB_TABLE_TYPE, "part of it is not dm-crypt: ");
+    _dm_reason(EB_TABLE_GAP, "its table does not cover it");
+    _dm_reason(EB_TABLE_EMPTY, "its table is empty");
+    _dm_reason(EB_TABLE_LONG, "its table is too long");
+    _dm_reason(EB_TABLE_UNREADABLE, "its table could not be read");
+    return 0;
+}
+
 fn test_edge_defaults_clear_all_five() {
     println("--- edge defaults clear all five fields (1.6.0) ---");
     var ec = alloc(48);
@@ -4884,6 +5128,7 @@ fn main() {
     test_edge_boot_pcr_parser();
     test_edge_config_parse();
     test_edge_measure_and_mount_keys();
+    test_edge_volume_table();
     test_edge_defaults_clear_all_five();
     test_unsafe_service_name_refused();
     test_edge_config_rejects();

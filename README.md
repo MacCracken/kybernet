@@ -46,7 +46,7 @@ Requires Cyrius 6.7.24 (`cyriusly install 6.7.24 && cyriusly use 6.7.24`).
 cyrius deps                                # Resolve deps from cyrius.cyml into lib/
 CYRIUS_DCE=1 cyrius build src/main.cyr build/kybernet   # Build (DCE recommended)
 CYRIUS_DCE=1 cyrius build src/agnos_init.cyr build/agnos-init   # agnos-init (see below)
-cyrius test src/test.cyr                   # Run 1179 tests
+cyrius test src/test.cyr                   # Run 1248 tests
 cyrius bench src/bench.cyr                 # Run benchmarks
 ```
 
@@ -68,11 +68,11 @@ is never linked into PID 1.
 |--------|-------|------|
 | main | 2183 | Boot sequence, argonaut init, event loop, emergency shell, shutdown |
 | svc_config | 1568 | JSON → ServiceDefinition; security, limits and edge blocks; config-read classification |
-| edge_boot | 1001 | Verified-boot pre-flight: TPM PCR, dm-verity verify and open, the PCR 15 measure, LUKS2 unlock and cap |
+| edge_boot | 1280 | Verified-boot pre-flight: TPM PCR, dm-verity verify and open, the PCR 15 measure, LUKS2 unlock and cap, the volume's cipher |
 | emergency_auth | 687 | Argon2id credential: record format, parameter bounds, legacy migration, file-vs-key source |
 | cgroup | 757 | Cgroup v2 controllers, paths, limits, move, kill, wait, teardown |
 | notify | 520 | sd_notify socket (READY, STOPPING, WATCHDOG, STATUS, RELOADING) |
-| seccomp | 516 | Seccomp BPF filter builder + loader |
+| seccomp | 512 | Seccomp BPF filter builder + loader |
 | privdrop | 437 | Capability dropping + no_new_privs + agnostik bridge |
 | sandbox | 351 | Landlock filesystem sandboxing (builder pattern) |
 | eventloop | 294 | epoll, timerfds, arch-gated `struct epoll_event` ABI |
@@ -89,7 +89,7 @@ is never linked into PID 1.
 | cmdline | 56 | `/proc/cmdline` token scanning |
 | loopback | 46 | Raises the loopback interface at boot |
 
-**10,081 lines of Cyrius** across `main.cyr` + 21 modules.
+**10,356 lines of Cyrius** across `main.cyr` + 21 modules.
 
 ## Features
 
@@ -131,10 +131,12 @@ is never linked into PID 1.
   measured into PCR 15 before the LUKS2 token unlock and a fixed marker is
   extended after it, so the data volume's key, enrolled to PCR 7 + 15, is
   released only to this root and only once per boot (argonaut's architecture
-  note 005). PCR baselines are compared and reported, deliberately not
-  enforced: the sealing is what enforces. `kybernet.edge=permissive` / `=off`
-  are the cmdline escape hatches. An absent `edge` config block means
-  detection-only.
+  note 005). The opened volume is then looked at: kybernet reads its table from the
+  kernel, and unless all of it is encrypted with `aes-xts-plain64` or
+  `xchacha20,aes-adiantum-plain64` the volume is closed and the boot refused.
+  PCR baselines are compared and reported, deliberately not enforced: the
+  sealing is what enforces. `kybernet.edge=permissive` / `=off` are the cmdline
+  escape hatches. An absent `edge` config block means detection-only.
 - **Deferred restarts** — a crash-looping service is re-launched on argonaut's
   exponential backoff from a reactor tick, not synchronously from the SIGCHLD
   handler.
@@ -169,7 +171,7 @@ is never linked into PID 1.
 - **Data-driven mount table** — not hardcoded per-mount calls
 - **sd_notify compatible** — READY, STOPPING, WATCHDOG, STATUS, RELOADING messages via epoll
 - **String builder** for path construction and logging
-- **1179 tests** (1174 on aarch64 — the seccomp allowlist is arch-specific), 56 benchmarks
+- **1248 tests** (1243 on aarch64 — the seccomp allowlist is arch-specific), 56 benchmarks
 
 ## Dependencies
 
@@ -208,14 +210,14 @@ boot. With the working lane moved onto the caller's arena it costs +25 KB.
 ## Testing
 
 ```sh
-cyrius test src/test.cyr            # 1179 assertions (1174 on aarch64)
+cyrius test src/test.cyr            # 1248 assertions (1243 on aarch64)
 bash scripts/bench-history.sh       # 56 benchmarks, load-tolerant regression gate
 bash qemu/boot-test.sh              # PID-1 boot harness, x86_64 (needs KVM)
 bash qemu/boot-test-aarch64.sh      # PID-1 boot harness, aarch64 (TCG, no KVM)
 ```
 
 The QEMU harness is the gate that matters: it boots kybernet as real PID 1 and
-asserts 273 properties across ten passes — the boot sequence, the reactor
+asserts 304 properties across ten passes — the boot sequence, the reactor
 (that it sleeps rather than spins, and that a SIGHUP spends no arena), services that exit
 at the moments where PID 1 could lose an exit, dm-verity
 verification against a real image pair on virtio disks, the emergency-auth prompt
@@ -225,7 +227,12 @@ the same board without daimon, where that shell must not read what is typed at t
 prompt or the recovery shell, and a TPM board. That last one boots on swtpm, a real TPM 2.0. It
 attests PCR 7, opens and mounts its verified root read-only, and unlocks a LUKS2
 volume whose token is sealed to PCR 7 + 15. From inside, after the cap, a second
-unseal must fail. A swapped root that is valid against its own hash must get no key.
+unseal must fail. The same board with a volume made with another cipher must be refused,
+with that cipher named, the volume closed and PCR 15 capped. When cryptsetup fails after it
+has opened the volume, the volume must be closed too, and a cap and a close that fail in the
+same boot must be reported. A cap that fails after a good unlock must refuse the boot by
+itself. What kybernet says about these must be in dmesg as well as on the console.
+A swapped root that is valid against its own hash must get no key.
 A corrupted root must read EIO from the bad block and still read the good one. The
 emergency-auth pass runs against **both** credential formats: the deprecated unsalted SHA-256 digest, and an Argon2id `v1` record. It also boots a
 group-readable `emergency.cred` with the right record in `config.json` as well,
@@ -234,7 +241,7 @@ file leaves no credential, and the config key is never its fallback. After a
 correct password, the shell kybernet execs is a probe that reports its own
 descriptors, signal mask and environment, and the gate checks each one.
 
-The aarch64 harness asserts 331 properties and exists because **a cross-build
+The aarch64 harness asserts 365 properties and exists because **a cross-build
 exiting 0 is not evidence**. It boots `kybernet-aarch64` as PID 1 under TCG —
 an x86 host cannot accelerate aarch64 — against a pinned, sha256-checked kernel.
 Besides the boot sequence, cgroup controllers, a real reactor iteration and a
@@ -255,7 +262,7 @@ no virtio-blk, so a pre-init copies the image into a RAM disk before kybernet st
 The edge pass therefore proves kybernet's half on aarch64 (the config, the exec, the
 verdict, the refusal), not the real veritysetup on aarch64.
 
-Its seventh pass does: the x86 harness's TPM board, on aarch64, with the same five boots
+Its seventh pass does: the x86 harness's TPM board, on aarch64, with the same eight boots
 and the same properties. It boots a different kernel and firmware from the other passes.
 Neither Alpine aarch64 kernel builds a TPM TIS driver, and only firmware measures PCR 7.
 So it boots Debian trixie's cloud-arm64 kernel through Debian's AAVMF, on Debian's arm64
@@ -288,7 +295,8 @@ operator tool, and CI still exercises its parameter validation.
   `root_mount` a kernel with dm-verity built in or loaded before kybernet starts
   (kybernet loads no modules). `tpm2_pcrread` for attestation. For `luks_enabled`,
   `tpm2_pcrextend`, `cryptsetup` and systemd's LUKS2 TPM2 token plugin with its
-  tpm2-tss libraries, and dm-crypt. Both harnesses gate all of it on a TPM board.
+  tpm2-tss libraries, dm-crypt, and a volume with an accepted cipher (above). Both
+  harnesses gate all of it on a TPM board.
 - OpenSSL 3.2+ — **provisioning only**, for `scripts/mkcred.sh`. Nothing kybernet
   runs at boot depends on it; the verifier is sigil's own Argon2id.
 

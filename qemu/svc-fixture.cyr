@@ -26,6 +26,9 @@
 #                    `READ-<path>-ERRNO=<n>` when it cannot be opened or read. The
 #                    observer for the verified root: dm-verity fails a corrupted
 #                    block with EIO, 5 (1.11.0). Exits 3 on an error.
+#   dmesg <string>   report each record of the kernel's log that holds that string as
+#                    `DMESG=<text>`. A line of kybernet's is on the console too, and this
+#                    says that it reached dmesg. Exits 3 when the log cannot be read.
 #   status           report this process's own confinement, see below
 #   relay <file>...  copy status reports from files to the console
 #   stat <path>...   report each path as `STAT-<path>=<kind> <mode> <uid>:<gid>`, kind
@@ -79,6 +82,10 @@
 #                    an empty environment, so no command resolved by name.
 #   TYPED            only where /etc/kyb-console-readers exists: it prompts and reads a
 #                    line from its stdin, as a shell does (1.13.0).
+#   READ-, STAT-     only on a TPM board: PCR 15 as `read` reports it, and as `stat` does
+#                    the data volume's node and the first device-mapper device. They say
+#                    what a board that refused its volume leaves to whoever has this shell.
+#   DMESG            there too: what edge boot wrote to dmesg, as `dmesg` reports it.
 #
 # THE MINIMAL BOARD (1.13.0) — argonaut's own BOOT_MINIMAL services, which run fixed
 # binaries, so this one is staged under their names:
@@ -93,6 +100,14 @@
 #                    second reader behind, as `conread` does.
 #   /usr/lib/agnos/agent_runtime  daimon: listens on the port after `--port` and answers
 #                    each request with an empty HTTP 200.
+#
+# A TPM BOARD WHOSE TOOLS FAIL — staged in the place of two of them, each with the real
+# one beside it as <its path>.real, which gets the same arguments:
+#   cryptsetup       does what it is asked and exits 1. So an `open` leaves the volume open
+#                    behind it, as one that was killed at its time limit can, and a `close`
+#                    that has closed it says that it has not.
+#   tpm2_pcrextend   exits 1 for the digest kybernet caps PCR 15 with, and extends nothing.
+#                    Any other goes to the real one.
 #
 # STATUS
 # ------
@@ -129,6 +144,9 @@ var CONSOLE = "/dev/console";
 var READERS_MARK = "/etc/kyb-console-readers";
 # The service on those boards whose reader is kept from dying (see conwait).
 var HELD = "kyb-once";
+var PCR15 = "/sys/class/tpm/tpm0/pcr-sha256/15";
+# SHA-256 of "kybernet: data volume unlocked".
+var PCR15_CAP = "217f4bd060b1c04be04de5146ed209d54068b162c60260e55a2bea9803360e6e";
 
 # GLOBAL scope: `var X[N]` is N SLOTS, i.e. N * 8 bytes (standing rule 2).
 var _CMD[64];        # /proc/self/cmdline: 512 bytes
@@ -497,6 +515,10 @@ fn do_write(path, line) {
 fn do_read(path) {
     if (path == 0) { return 3; }
     if (open_sink() < 0) { return 3; }
+    return report_read(path);
+}
+
+fn report_read(path) {
     line_add("READ-");
     line_add(path);
     var fd = sys_open(path, O_RDONLY | O_CLOEXEC, 0);
@@ -520,6 +542,54 @@ fn do_read(path) {
     line_add("=");
     line_add(&_VAL);
     line_emit();
+    return 0;
+}
+
+# Each record of the kernel's log that holds `want`, as DMESG. A read of /dev/kmsg gives one
+# record, "<level>,<number>,<time>,<flags>;<text>" and a newline, and EAGAIN after the last.
+fn report_dmesg(want) {
+    var fd = sys_open("/dev/kmsg", O_RDONLY | O_NONBLOCK | O_CLOEXEC, 0);
+    if (fd < 0) { return 3; }
+    var n = sys_read(fd, &_ST, 8191);
+    while (n > 0) {
+        store8(&_ST + n, 0);
+        var text = &_ST + strstr(&_ST, ";") + 1;
+        var end = text;
+        while (load8(end) != 0 && load8(end) != 10) { end = end + 1; }
+        store8(end, 0);
+        if (strstr(text, want) >= 0) { emit_kv("DMESG", text); }
+        n = sys_read(fd, &_ST, 8191);
+    }
+    sys_close(fd);
+    return 0;
+}
+
+fn do_dmesg(want) {
+    load_cgroup();
+    if (want == 0) { return 3; }
+    if (open_sink() < 0) { return 3; }
+    return report_dmesg(want);
+}
+
+# Run <argv[0]>.real with this process's arguments, argv[0] among them: tpm2 is one program
+# that goes by it. 0 when it exited 0.
+fn run_real() {
+    if (path_join3(argv_at(0), ".real", "") < 0) { return 3; }
+    var argv[160];                              # 20 pointers, the last a NULL
+    memset(&argv, 0, 160);
+    for (var i = 0; i < 19; i = i + 1) { store64(&argv + i * 8, argv_at(i)); }
+    var envp[16];
+    store64(&envp, "PATH=/usr/sbin:/sbin:/usr/bin:/bin");
+    store64(&envp + 8, 0);
+    var pid = sys_fork();
+    if (pid < 0) { return 3; }
+    if (pid == 0) {
+        sys_execve(&_PATH, &argv, &envp);
+        sys_exit(127);
+    }
+    var st[8];
+    store64(&st, 0);
+    if (sys_waitpid(pid, &st, 0) != pid || load32(&st) != 0) { return 1; }
     return 0;
 }
 
@@ -611,6 +681,12 @@ fn do_shell() {
     _want_sigblk = 1;
     report_status();
     report_env();
+    if (sys_access(PCR15, 0) == 0) {
+        report_read(PCR15);
+        report_stat("/dev/mapper/agnos-data");
+        report_stat("/sys/block/dm-0");
+        report_dmesg("edge");
+    }
     if (sys_access(READERS_MARK, 0) == 0) {
         # Killed before this shell was started, so none of it may be left.
         if (service_procs(HELD) > 0) { emit_kv("HELD-LEFT", "1"); } else { emit_kv("HELD-LEFT", "0"); }
@@ -697,39 +773,43 @@ fn add_oct4(v) {
     return line_add(&_NUMB);
 }
 
+fn report_stat(p) {
+    line_add("ST[");
+    line_add(_leaf);
+    line_add("]-STAT-");
+    line_add(p);
+    line_add("=");
+    var st[STAT_BUFSZ];
+    var r = sys_lstat(p, &st);
+    if (r != 0) {
+        line_add("absent");
+    } else {
+        var mode = load32(&st + STAT_MODE) & 0xFFFF;
+        var ft = mode & 0xF000;
+        if (ft == 0x4000) {
+            line_add("dir ");
+        } elif (ft == 0xA000) {
+            line_add("link ");
+        } elif (ft == 0x8000) {
+            line_add("file ");
+        } else {
+            line_add("other ");
+        }
+        add_oct4(mode & 4095);
+        line_add(" ");
+        add_dec(load32(&st + STAT_UID));
+        line_add(":");
+        add_dec(load32(&st + STAT_GID));
+    }
+    return line_emit();
+}
+
 fn do_stat() {
     if (open_sink() < 0) { return 3; }
     var i = 2;
     var p = argv_at(i);
     while (p != 0) {
-        line_add("ST[");
-        line_add(_leaf);
-        line_add("]-STAT-");
-        line_add(p);
-        line_add("=");
-        var st[STAT_BUFSZ];
-        var r = sys_lstat(p, &st);
-        if (r != 0) {
-            line_add("absent");
-        } else {
-            var mode = load32(&st + STAT_MODE) & 0xFFFF;
-            var ft = mode & 0xF000;
-            if (ft == 0x4000) {
-                line_add("dir ");
-            } elif (ft == 0xA000) {
-                line_add("link ");
-            } elif (ft == 0x8000) {
-                line_add("file ");
-            } else {
-                line_add("other ");
-            }
-            add_oct4(mode & 4095);
-            line_add(" ");
-            add_dec(load32(&st + STAT_UID));
-            line_add(":");
-            add_dec(load32(&st + STAT_GID));
-        }
-        line_emit();
+        report_stat(p);
         i = i + 1;
         p = argv_at(i);
     }
@@ -1161,6 +1241,14 @@ fn main() {
         if (streq(mode, "--port") == 0) { return 3; }
         return do_listen(parse_uint(argv_at(2)));
     }
+    if (basename_is(argv_at(0), "cryptsetup") == 1) {
+        run_real();
+        return 1;
+    }
+    if (basename_is(argv_at(0), "tpm2_pcrextend") == 1) {
+        if (strstr(mode, PCR15_CAP) >= 0) { return 1; }
+        return run_real();
+    }
     if (streq(mode, "true") == 1) { return 0; }
     if (streq(mode, "false") == 1) { return 1; }
     if (streq(mode, "sleep") == 1) {
@@ -1179,6 +1267,7 @@ fn main() {
         load_cgroup();
         return do_read(argv_at(2));
     }
+    if (streq(mode, "dmesg") == 1) { return do_dmesg(argv_at(2)); }
     if (streq(mode, "status") == 1) { return do_status(); }
     if (streq(mode, "stat") == 1) {
         load_cgroup();

@@ -30,7 +30,7 @@ argonaut-side defects reachable from kybernet's boot path.
 
 What the split actually buys is that the service-management logic is
 independently tested (2,124 assertions in argonaut's own suite at 1.21.0, against
-kybernet's 1,179) and independently versioned, so a change there is reviewed and
+kybernet's 1,248) and independently versioned, so a change there is reviewed and
 gated on its own before kybernet pins the tag. That is real value — it is just
 not fault isolation.
 
@@ -57,6 +57,9 @@ Phase 6c: Edge-boot pre-flight — capability detect, PCR read,
           dm-verity integrity verification                       (1.2.0/1.5.7)
           then dm-verity open + read-only mount, and the PCR 15
           measure, LUKS2 token unlock and cap                    (1.11.0)
+          then the opened volume's table, read from the kernel:
+          another cipher than the accepted ones closes it and
+          refuses the boot
 Phase 7 : Run boot stages (OK / SKIP / FAIL per stage)           (1.5.1)
 Phase 8 : Start services (wave-based, cgroup + limits before fork)
 Phase 9 : Enter the epoll event loop
@@ -90,7 +93,7 @@ All under `src/lib/`, included by `src/main.cyr`.
 | `svc_config.cyr` | JSON → `ServiceDefinition`, security / limits / edge blocks |
 | `boot_stages.cyr` | Per-stage work with OK / SKIP / FAIL status |
 | `restart_queue.cyr` | Deferred service restarts, static storage |
-| `edge_boot.cyr` | Verified-boot pre-flight: TPM, PCR, dm-verity verify and open, read-only root mount, PCR 15 measure → LUKS2 unlock → cap |
+| `edge_boot.cyr` | Verified-boot pre-flight: TPM, PCR, dm-verity verify and open, read-only root mount, PCR 15 measure → LUKS2 unlock → cap → which cipher the volume uses |
 | `emergency_auth.cyr` | Emergency-shell credential: `v1$t$m$p$salt$tag` Argon2id record, parameter bounds, legacy-digest migration (1.5.9) |
 
 ## Dependencies

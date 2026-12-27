@@ -34,7 +34,9 @@
 #   - LUKS unlock, with argonaut architecture note 005's key policy: the verified
 #     root hash is measured into PCR 15 before the unlock and PCR 15 is capped
 #     after it, so a token enrolled to PCR 7 + 15 releases its key only for this
-#     root, and only once per boot.
+#     root, and only once per boot. A volume that the unlock has opened is closed again
+#     unless the unlock succeeded and the kernel's own table says that all of the
+#     volume is encrypted with a cipher from a short list (_eb_unlock_judge).
 # The modules these need are loaded before PID 1 starts, never by it.
 #
 # STILL OPEN:
@@ -496,6 +498,246 @@ fn _eb_luks_open(budget_ms) {
     return run_safe_cmd_timeout(cmd, budget_ms);
 }
 
+# cryptsetup close: the mapping, its /dev/mapper node, and what cryptsetup put under it. A
+# volume that will not close is reported on the console and in dmesg. The bound is its own
+# and `max_boot_ms` does not cut it down: the boot is refused already, and a close that was
+# killed would leave the volume open.
+fn _eb_luks_close() {
+    var cmd = safe_cmd_new(str_from("cryptsetup"));
+    safe_cmd_add_arg(cmd, str_from("close"));
+    safe_cmd_add_arg(cmd, str_from("--"));
+    safe_cmd_add_arg(cmd, _eb_luks_name);
+    var rc = run_safe_cmd_timeout(cmd, EB_OPEN_TIMEOUT_MS);
+    if (rc != 0) {
+        klog2("edge boot: the data volume could NOT be closed, exit ", _u64_str(rc));
+        kmsg("kybernet: edge boot: the data volume could NOT be closed");
+    }
+    return 0;
+}
+
+# ================================================================
+# What the opened volume is encrypted with
+# ================================================================
+#
+# `cryptsetup open` exits 0 when it has made the mapping its header describes, whatever
+# cipher that header names. So kybernet asks the kernel for the table that is active and
+# keeps the volume only when every target is dm-crypt, together they cover the device, and
+# each names a cipher from edge_cipher_ok's list.
+#
+# ⚠ THIS DOES NOT AUTHENTICATE THE HEADER. It says how the volume is encrypted, not whose
+# volume it is (SECURITY.md).
+#
+# THE KERNEL IS ASKED DIRECTLY, with device-mapper's DM_TABLE_STATUS ioctl, not through a
+# child process. It is the kernel's ABI and the same on every arch, it needs no `dmsetup`
+# on the board and no output format to follow, and it takes nothing from the arena PID 1
+# never resets. The answer is a copy of what the kernel holds, with no I/O behind it, so
+# there is no wait to bound.
+#
+# ⚠ A TABLE CAN HOLD THE VOLUME KEY. dm-crypt prints the key in hex when cryptsetup did not
+# load it through the kernel keyring. So the reply is read into one static buffer that is
+# cleared before anything is logged, the kernel is told to wipe its own copies
+# (DM_SECURE_DATA_FLAG), and the only bytes kept are a cipher or type name in _eb_found.
+#
+#   struct dm_ioctl {              offset     struct dm_target_spec {   offset
+#       __u32 version[3];             0           __u64 sector_start;      0
+#       __u32 data_size;             12           __u64 length;            8
+#       __u32 data_start;            16           __s32 status;           16
+#       __u32 target_count;          20           __u32 next;             20
+#       __s32 open_count;            24           char target_type[16];   24
+#       __u32 flags;                 28       };                   total  40
+#       __u32 event_nr, padding;     32       and then the target's own line, with a NUL.
+#       __u64 dev;                   40       `next` counts from the first target.
+#       char name[128];              48
+#       char uuid[129], data[7];    176
+#   };                       total  312
+enum EbDmAbi {
+    EB_DM_TABLE_STATUS = 0xC138FD0C;     # _IOWR(0xfd, 12, struct dm_ioctl)
+    EB_DM_SIZE_OFF = 12;
+    EB_DM_START_OFF = 16;
+    EB_DM_COUNT_OFF = 20;
+    EB_DM_FLAGS_OFF = 28;
+    EB_DM_DEV_OFF = 40;
+    EB_DM_NAME_OFF = 48;
+    EB_DM_HEAD = 312;
+    EB_DM_SPEC_LEN_OFF = 8;
+    EB_DM_SPEC_NEXT_OFF = 20;
+    EB_DM_SPEC_TYPE_OFF = 24;
+    EB_DM_SPEC = 40;
+    EB_DM_FLAG_TABLE = 0x10;             # the table, not the status
+    EB_DM_FLAG_FULL = 0x100;             # out: the reply did not fit
+    EB_DM_FLAG_NOFLUSH = 0x800;          # do not flush anything to answer
+    EB_DM_FLAG_SECURE = 0x8000;          # wipe the kernel's copies
+    EB_DM_BUF = 4096;                    # a LUKS2 volume's table takes about 450 bytes
+    EB_FOUND_MAX = 64;
+}
+
+# What a table says. Everything but EB_TABLE_OK refuses the volume.
+enum EbTable {
+    EB_TABLE_OK = 0;
+    EB_TABLE_CIPHER = 1;       # dm-crypt with a cipher that is not on the list
+    EB_TABLE_TYPE = 2;         # a target that is not dm-crypt
+    EB_TABLE_GAP = 3;          # the targets do not cover the device
+    EB_TABLE_EMPTY = 4;
+    EB_TABLE_LONG = 5;         # more than EB_DM_BUF holds, which no LUKS2 volume needs
+    EB_TABLE_UNREADABLE = 6;
+}
+
+var _eb_dm: u8[EB_DM_BUF];
+var _eb_found: u8[65];       # the name that was refused, EB_FOUND_MAX bytes and a NUL
+
+# The accepted ciphers, as dm-crypt spells them, compared whole.
+#   aes-xts-plain64                  what luksFormat makes unless told otherwise.
+#   xchacha20,aes-adiantum-plain64   made for CPUs without AES instructions, which is
+#                                    what many ARM boards have.
+# ⚠ config.json CANNOT ADD ONE. The list says what is sound, and that is not a board's
+# choice: a key for it would be one more value that can be wrong, on the path that decides
+# whether data is protected at all. Another cipher is a line here and a release.
+fn edge_cipher_ok(s, n) {
+    if (n == 15 && memeq(s, "aes-xts-plain64", 15) == 1) { return 1; }
+    if (n == 30 && memeq(s, "xchacha20,aes-adiantum-plain64", 30) == 1) { return 1; }
+    return 0;
+}
+
+# Keep `n` bytes at `s` for the log line. They come from the volume's header, so they are
+# bounded, and a byte that is not a printable character shows as '?'.
+fn _eb_keep_found(s, n) {
+    if (n > EB_FOUND_MAX) { n = EB_FOUND_MAX; }
+    for (var i = 0; i < n; i = i + 1) {
+        var c = load8(s + i);
+        if (c < 33 || c > 126) { c = 63; }
+        store8(&_eb_found + i, c);
+    }
+    store8(&_eb_found + n, 0);
+    return 0;
+}
+
+# The length of the word at `s`: up to a space, a NUL or `end`.
+fn _eb_word_len(s, end) {
+    var n = 0;
+    while (s + n < end && load8(s + n) != 0 && load8(s + n) != 32) { n = n + 1; }
+    return n;
+}
+
+# Judge the DM_TABLE_STATUS reply at `p`, a buffer of `cap` bytes, for a device of
+# `sectors` 512-byte sectors. An EbTable, with the name it refuses in _eb_found.
+fn edge_table_check(p, cap, sectors) {
+    store8(&_eb_found, 0);
+    if ((load32(p + EB_DM_FLAGS_OFF) & EB_DM_FLAG_FULL) != 0) { return EB_TABLE_LONG; }
+    var count = load32(p + EB_DM_COUNT_OFF);
+    if (count == 0) { return EB_TABLE_EMPTY; }
+    var size = load32(p + EB_DM_SIZE_OFF);
+    var first = load32(p + EB_DM_START_OFF);
+    if (size > cap || first < EB_DM_HEAD) { return EB_TABLE_UNREADABLE; }
+    var end = p + size;
+    var at = p + first;
+    var sector = 0;
+    for (var i = 0; i < count; i = i + 1) {
+        if (at + EB_DM_SPEC >= end) { return EB_TABLE_UNREADABLE; }
+        if (load64(at) != sector) { return EB_TABLE_GAP; }
+        sector = sector + load64(at + EB_DM_SPEC_LEN_OFF);
+        var type = at + EB_DM_SPEC_TYPE_OFF;
+        var line = at + EB_DM_SPEC;
+        if (memeq(type, "crypt", 6) == 0) {       # its NUL too
+            _eb_keep_found(type, _eb_word_len(type, line));
+            return EB_TABLE_TYPE;
+        }
+        # dm-crypt's line begins with its cipher. The key is the word after it.
+        var cn = _eb_word_len(line, end);
+        if (edge_cipher_ok(line, cn) == 0) {
+            _eb_keep_found(line, cn);
+            return EB_TABLE_CIPHER;
+        }
+        at = p + first + load32(at + EB_DM_SPEC_NEXT_OFF);
+        if (at < line) { return EB_TABLE_UNREADABLE; }
+    }
+    if (sector != sectors) { return EB_TABLE_GAP; }
+    return EB_TABLE_OK;
+}
+
+# Device number `dev`, as the kernel encodes it for a dm_ioctl, as its size file in sysfs.
+fn _eb_size_path(dev, out) {
+    memcpy(out, "/sys/dev/block/", 15);
+    var n = 15 + fmt_int_buf((dev >> 8) & 0xFFF, out + 15);
+    store8(out + n, 58);
+    n = n + 1;
+    n = n + fmt_int_buf((dev & 0xFF) | ((dev >> 12) & 0xFFF00), out + n);
+    memcpy(out + n, "/size", 6);
+    return 0;
+}
+
+# The size of that device in 512-byte sectors, or -1.
+fn _eb_dev_sectors(dev) {
+    var path[64];
+    var text[32];
+    _eb_size_path(dev, &path);
+    var n = file_read_all(&path, &text, 31);
+    if (n < 1) { return 0 - 1; }
+    store8(&text + n, 0);
+    return atoi(&text);
+}
+
+# Judge the reply in _eb_dm, or `r`, the error the ioctl gave instead, and clear it: from
+# here on nothing that may hold a key is left in PID 1.
+fn _eb_table_judge(r, sectors) {
+    var v = EB_TABLE_UNREADABLE;
+    store8(&_eb_found, 0);
+    if (r == 0) { v = edge_table_check(&_eb_dm, EB_DM_BUF, sectors); }
+    memset(&_eb_dm, 0, EB_DM_BUF);
+    return v;
+}
+
+# Ask the kernel for the active table of the mapping `name`, a Str that validate_mapper_name
+# has passed: 32 bytes at most. 0 with the reply in _eb_dm, or the error. Whoever asks clears
+# _eb_dm: the reply can hold the volume key.
+fn _eb_dm_ask(name) {
+    memset(&_eb_dm, 0, EB_DM_BUF);
+    store32(&_eb_dm, 4);                 # version 4.0.0, which every kernel here answers
+    store32(&_eb_dm + EB_DM_SIZE_OFF, EB_DM_BUF);
+    store32(&_eb_dm + EB_DM_START_OFF, EB_DM_HEAD);
+    store32(&_eb_dm + EB_DM_FLAGS_OFF, EB_DM_FLAG_TABLE | EB_DM_FLAG_NOFLUSH | EB_DM_FLAG_SECURE);
+    memcpy(&_eb_dm + EB_DM_NAME_OFF, str_data(name), str_len(name));
+    var fd = sys_open("/dev/mapper/control", O_RDWR | O_CLOEXEC, 0);
+    if (fd < 0) { return fd; }
+    var r = sys_ioctl(fd, EB_DM_TABLE_STATUS, &_eb_dm);
+    sys_close(fd);
+    return r;
+}
+
+# Read and judge the active table of the mapping `name`.
+fn edge_table_read(name) {
+    var r = _eb_dm_ask(name);
+    return _eb_table_judge(r, _eb_dev_sectors(load64(&_eb_dm + EB_DM_DEV_OFF)));
+}
+
+# 1 if there is a mapping `name`, whatever its table.
+fn _eb_mapped(name) {
+    var r = _eb_dm_ask(name);
+    memset(&_eb_dm, 0, EB_DM_BUF);
+    return r == 0;
+}
+
+# The start of the log line for a refused volume. It ends in _eb_found, which is empty
+# when there is no name to give.
+fn edge_table_reason(v) {
+    if (v == EB_TABLE_CIPHER) { return "edge boot: data volume refused, its cipher is not accepted: "; }
+    if (v == EB_TABLE_TYPE) { return "edge boot: data volume refused, part of it is not dm-crypt: "; }
+    if (v == EB_TABLE_GAP) { return "edge boot: data volume refused, its table does not cover it"; }
+    if (v == EB_TABLE_EMPTY) { return "edge boot: data volume refused, its table is empty"; }
+    if (v == EB_TABLE_LONG) { return "edge boot: data volume refused, its table is too long"; }
+    return "edge boot: data volume refused, its table could not be read";
+}
+
+# 1 when the volume that has just been opened may be used. Otherwise it says why, on the
+# console and in dmesg, closes the volume and returns 0.
+fn _eb_volume_accepted() {
+    var v = edge_table_read(_eb_luks_name);
+    if (v == EB_TABLE_OK) { return 1; }
+    klog2(edge_table_reason(v), &_eb_found);
+    kmsg2(edge_table_reason(v), &_eb_found);
+    _eb_luks_close();
+    return 0;
+}
+
 # Open the verified root and mount it read-only at `root_mount`. 1 on success.
 fn _eb_mount_root(budget_ms) {
     var rc = _eb_verity_open(budget_ms);
@@ -514,8 +756,30 @@ fn _eb_mount_root(budget_ms) {
     return 1;
 }
 
-# Measure, unlock, cap. 0 when every step succeeded, else which failed:
-# 1 measure, 2 unlock, 3 cap (after a successful unlock).
+# What an unlock comes to: `u` is cryptsetup's exit, `c` the cap's, and `before` and `after`
+# whether the mapping was there. 0 when the volume may be used, else which step failed: 2
+# unlock, 3 cap (after a successful unlock), 4 the volume is not encrypted as it must be, 5
+# unlock, after cryptsetup had opened the volume. At 4 and 5 the volume has been closed again,
+# or _eb_luks_close has reported that it could not be.
+fn _eb_unlock_judge(u, c, before, after) {
+    if (u != 0) {
+        # A failed cryptsetup can leave the volume open: one that is killed at its time limit
+        # may have made the mapping by then. One that was there before is not ours to close.
+        if (before == 0 && after == 1) {
+            _eb_luks_close();
+            return 5;
+        }
+        return 2;
+    }
+    # Before the cap's result, so that a cap that failed does not leave an unaccepted volume
+    # open.
+    if (_eb_volume_accepted() == 0) { return 4; }
+    if (c != 0) { return 3; }
+    return 0;
+}
+
+# Measure, unlock, cap, and look at what was unlocked. 0 when every step succeeded, 1 when
+# the root could not be measured, else what _eb_unlock_judge says.
 fn _eb_unlock_measured(start_ms, max_ms) {
     var meas = edge_root_measurement(_eb_root_hash);
     if (meas == 0) { return 1; }
@@ -523,15 +787,20 @@ fn _eb_unlock_measured(start_ms, max_ms) {
         return 1;
     }
     klog("edge boot: verified root measured into PCR 15");
+    var before = _eb_mapped(_eb_luks_name);
     var u = _eb_luks_open(_eb_step_budget(start_ms, max_ms, EB_OPEN_TIMEOUT_MS));
-    # The cap runs whatever the unlock did: after this point no state of this boot
-    # may unseal the key, and a refused unlock is still an attempt something could
-    # repeat from a shell.
+    # The cap runs whatever the unlock did, and before anything else: after this point
+    # no state of this boot may unseal the key, and a refused unlock is still an attempt
+    # something could repeat from a shell. A cap that failed is reported here, because the
+    # refusal gives one reason only and the volume's comes first.
     var c = _eb_pcr_extend(EB_PCR_ROOT, EB_PCR_CAP, _eb_step_budget(start_ms, max_ms, EB_TPM_TIMEOUT_MS));
-    if (u != 0) { return 2; }
-    if (c != 0) { return 3; }
-    klog("edge boot: PCR 15 capped");
-    return 0;
+    if (c == 0) {
+        klog("edge boot: PCR 15 capped");
+    } else {
+        klog2("edge boot: PCR 15 could NOT be capped, the key could be unsealed again, exit ", _u64_str(c));
+        kmsg("kybernet: edge boot: PCR 15 could NOT be capped, the key could be unsealed again");
+    }
+    return _eb_unlock_judge(u, c, before, _eb_mapped(_eb_luks_name));
 }
 
 # Compare the live PCR readings against the configured baselines.
@@ -941,7 +1210,8 @@ fn edge_boot_run(config) {
     #
     # Each refusal names its reason, because each has a different fix: an
     # unverified root, no TPM, a TPM that would not release the key (a different
-    # root, or a token enrolled to other values), or a cap that did not land.
+    # root, or a token enrolled to other values), a cryptsetup that failed with the
+    # volume open, a volume whose encryption is not accepted, or a cap that did not land.
     if (luks_req == 1) {
         if (_eb_luks_device == 0) {
             return _eb_refuse("FATAL: luks_enabled set but no luks_device configured",
@@ -963,6 +1233,15 @@ fn edge_boot_run(config) {
         if (lu == 2) {
             return _eb_refuse("FATAL: LUKS unlock FAILED - the TPM released no key for this root",
               "edge-boot REFUSED: LUKS unlock failed (wrong root, or the token is enrolled to other PCRs)");
+        }
+        if (lu == 5) {
+            return _eb_refuse(
+              "FATAL: LUKS unlock FAILED - cryptsetup opened the data volume, then failed or ran out of time",
+              "edge-boot REFUSED: cryptsetup opened the data volume, then failed or ran out of time");
+        }
+        if (lu == 4) {
+            return _eb_refuse("FATAL: LUKS unlock FAILED - the data volume's encryption was not accepted",
+              "edge-boot REFUSED: the data volume's encryption was not accepted");
         }
         if (lu == 3) {
             return _eb_refuse("FATAL: PCR 15 could not be capped after the unlock - the key could be unsealed again",
