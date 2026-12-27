@@ -18,8 +18,10 @@ the password can be typed: with echo turned off after it, a line typed at once w
 until every session process that was killed is gone, because until then one can still take a line. Both
 boot gates type the moment a prompt shows, and name a boot that runs into its ceiling (`qemu/console.sh`).
 Both boot budgets count the guest's instructions, so a busy host does not fail them: 3,300 ms on aarch64
-(1,785 to 1,899 over 80 images), and 950 ms on x86_64 (549 to 630 over 36), whose timed boot is one of
-its own. Suite 1138 / 1133. Harness 263, aarch64 boot gate 320.
+(1,785 to 1,918 over 112 images), and 950 ms on x86_64 (543 to 630 over 144), whose timed boot is one of
+its own. No service's exit is lost any more: kybernet takes the children argonaut's pid probes leave,
+which argonaut took and dropped the status of, and reads every pending signal at once (standing rule 54).
+Suite 1179 / 1174. Harness 273, aarch64 boot gate 331.
 
 **1.12.0**: non-root default services. argonaut 1.20.0 gives a service definition a uid, gid,
 supplementary groups and cgroup delegation, and its four AGNOS defaults use them: daimon 900:900
@@ -377,12 +379,12 @@ both 1.16.6 at 6.7.18, and the warning still fires.
 | Arch | Bytes | `e_machine` |
 |---|---|---|
 | x86_64 (`CYRIUS_DCE=1`) | 565,816 | `0x3e` |
-| aarch64 (`CYRIUS_DCE=1`) | 1,737,256 | `0xb7` |
+| aarch64 (`CYRIUS_DCE=1`) | 1,802,792 | `0xb7` |
 | agnos-init x86_64 (`CYRIUS_DCE=1`) | 71,672 | `0x3e` |
 | agnos-init aarch64 (`CYRIUS_DCE=1`) | 1,640,432 | `0xb7` |
 
 1.12.0 was 1,143,360 / 2,736,272 / 570,288 / 2,593,408 B. On x86_64 kybernet's data segment is 32,912 B
-in the file, from 508,128, most of which was Unicode tables nothing read, and its code 529,160 B, from
+in the file, from 508,128, most of which was Unicode tables nothing read, and its code 529,120 B, from
 633,600. The sibling-free reproduction gives the same four binaries and the same lock.
 
 ⚠ Binary layout is a benchmark input. `strlen(52 chars)` moved +42% at the 1.8.0 bump and −37% at
@@ -396,21 +398,21 @@ the build; that is standing rule 32.
 
 | Gate | Count | Enforcement |
 |---|---|---|
-| `cyrius test src/test.cyr` | **1138** assertions | floor read from CLAUDE.md; a shrinking suite fails |
-| `bash scripts/aarch64-exec-gate.sh` | **1133** assertions + 5 syscall probes | executes aarch64 under `qemu-user`; its own declared floor |
-| `bash qemu/boot-test-aarch64.sh` | **320** properties, 9 passes, 39 services, the TPM board's five boots | boots `kybernet-aarch64` as PID 1 (TCG), entropy-starved; needs host `veritysetup`, and swtpm for pass 7 |
-| `bash qemu/boot-test.sh` | **263** properties, 9 passes, the TPM board's five boots among them | `HARNESS_STRICT=1` in CI makes a skip a failure, a missing swtpm included |
+| `cyrius test src/test.cyr` | **1179** assertions | floor read from CLAUDE.md; a shrinking suite fails |
+| `bash scripts/aarch64-exec-gate.sh` | **1174** assertions + 5 syscall probes | executes aarch64 under `qemu-user`; its own declared floor |
+| `bash qemu/boot-test-aarch64.sh` | **331** properties, 10 passes, 40 services, the TPM board's five boots | boots `kybernet-aarch64` as PID 1 (TCG), entropy-starved; needs host `veritysetup`, and swtpm for pass 7 |
+| `bash qemu/boot-test.sh` | **273** properties, 10 passes, the TPM board's five boots among them | `HARNESS_STRICT=1` in CI makes a skip a failure, a missing swtpm included |
 | `bash scripts/verify-lock.sh` | 2 halves, 5 commit pins | the committed lock (HEAD's, not the working tree's) vs a fresh resolve |
 | `bash scripts/bench-history.sh` | **56** benchmarks (1 reported-not-gated) | ≥15% flag against history, decided by a same-machine A/B against the previous tag; `LAYOUT_SENSITIVE` names the one exempt benchmark, `is_mounted` |
 | `cyrius lint` | 0 warnings, **0 untracked deferrals** | HARD GATE, both halves |
 | `cyrius fmt --check` | clean | non-mutating; never `diff <(cyrius fmt …)` |
 
-⚠ **1138 and 1133 are both correct, and neither floor gates the other.** Six assertions are
+⚠ **1179 and 1174 are both correct, and neither floor gates the other.** Six assertions are
 x86-only (`BS_OPEN`/`BS_STAT`/`BS_LSTAT`/`BS_PIPE`/`BS_POLL`/`BS_NANOSLEEP`) and one is
 aarch64-only (`BS_PPOLL`). Both floors are declared in CLAUDE.md and must be bumped
 together. **Do not pad the short arch to equalise them.**
 
-22 modules in `src/lib/`. 40 services in the x86 harness and 39 in the aarch64 gate, one of each left out by `required_for_modes`. 8 `.cyr` files under `qemu/`.
+22 modules in `src/lib/`. 41 services in the x86 harness and 40 in the aarch64 gate, one of each left out by `required_for_modes`. 8 `.cyr` files under `qemu/`.
 
 ## Verification posture
 
@@ -447,7 +449,7 @@ repair. Every dep it pins is tagged and on the remote.
 
 ## Next
 
-**No release is numbered after 1.13.0.** All 9 open items in [roadmap.md](roadmap.md) are Gated, each
+**No release is numbered after 1.13.0.** All 10 open items in [roadmap.md](roadmap.md) are Gated, each
 with its gate named. 1.13.0 closed three: the Unicode tables, the entropy wait and the minimal
 board's console shell.
 

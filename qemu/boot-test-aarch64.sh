@@ -60,6 +60,7 @@
 #
 # Pass 8 (1.13.0) is the minimal board: argonaut's own services, not configured ones.
 # Pass 9 is that board with no daimon: the emergency shell beside a console session.
+# Pass 10 is the reap board: services that end where PID 1 can lose their exit.
 #
 # ⚠ One x86 fixture has no counterpart here, deliberately: the busybox `kyb-seccomp`,
 # a glibc shell run under `seccomp: basic`. The `kyb-seccomp-on`/`-off` pair below
@@ -121,7 +122,7 @@ KYB_BUDGET_MS="${A64_KYB_BUDGET_MS:-3300}"
 # -icount the boot that is timed gets 8 ns of guest time per instruction, and a sleep is
 # skipped over, so the host is not in the span: one image gives one span on one QEMU, busy
 # host or not. This gate archives its image anew on every run, and that moves the span:
-# 1785 to 1899 ms over 80 images, half of them on QEMU 10.2 and half on 11.1. Only that
+# 1785 to 1918 ms over 112 images, half of them on QEMU 10.2 and half on 11.1. Only that
 # boot runs this way.
 ICOUNT="shift=3,sleep=off"
 
@@ -320,6 +321,9 @@ cat > "$ROOT/etc/kybernet/config.json" << 'CFGEOF'
       "type": "simple", "restart": "never" },
     { "name": "kyb-crash", "binary": "/usr/bin/kyb-svc-fixture", "args": ["false"],
       "type": "simple", "restart": "on-failure" },
+    { "name": "kyb-flap", "binary": "/usr/bin/kyb-svc-fixture", "args": ["false"],
+      "type": "simple", "restart": "on-failure",
+      "restart_config": { "max_restarts": 1000, "base_delay_ms": 100, "max_delay_ms": 100 } },
     { "name": "kyb-limited", "binary": "/usr/bin/kyb-svc-fixture", "args": ["status"],
       "type": "oneshot", "restart": "never",
       "limits": { "memory_max": 67108864, "memory_high": 50331648, "cpu_weight": 250,
@@ -330,7 +334,7 @@ cat > "$ROOT/etc/kybernet/config.json" << 'CFGEOF'
     { "name": "kyb-orphan", "binary": "/usr/bin/kyb-svc-fixture", "args": ["orphan"],
       "type": "oneshot", "restart": "never" },
     { "name": "kyb-health", "binary": "/usr/bin/kyb-svc-fixture", "args": ["sleep", "600"],
-      "type": "simple", "restart": "on-failure",
+      "type": "simple", "restart": "on-failure", "depends_on": ["kyb-id-relay"],
       "health_check": { "type": "tcp", "target": "127.0.0.1", "port": 9,
                         "interval_ms": 1000, "timeout_ms": 200, "retries": 10 } },
     { "name": "kyb-wdog", "binary": "/usr/bin/kyb-svc-fixture", "args": ["sleep", "600"],
@@ -338,7 +342,7 @@ cat > "$ROOT/etc/kybernet/config.json" << 'CFGEOF'
       "health_check": { "type": "tcp", "target": "127.0.0.1", "port": 9,
                         "interval_ms": 1000, "timeout_ms": 200, "retries": 1 } },
     { "name": "kyb-hc-conf", "binary": "/usr/bin/kyb-svc-fixture", "args": ["sleep", "600"],
-      "type": "simple", "restart": "never",
+      "type": "simple", "restart": "never", "depends_on": ["kyb-id-relay"],
       "security": { "seccomp": "basic", "no_new_privs": true, "capabilities": [] },
       "health_check": { "type": "command", "target": "/usr/bin/kyb-svc-fixture status",
                         "interval_ms": 1000, "timeout_ms": 800, "retries": 10 } },
@@ -541,6 +545,14 @@ cat > "$SROOT/etc/kybernet/config.json" << 'SLOWEOF'
 }
 SLOWEOF
 _mk_cpio "$SROOT" "$SCPIO"
+
+# --- pass 10's image: the reap board, whose config the x86 gate shares (1.13.0) -----
+RROOT="${CACHE}/root-a64-reap"
+RCPIO="${CACHE}/initramfs-a64-reap.cpio.gz"
+rm -rf "$RROOT"
+cp -a "$ROOT" "$RROOT"
+cp "${SCRIPT_DIR}/reap-board.json" "$RROOT/etc/kybernet/config.json"
+_mk_cpio "$RROOT" "$RCPIO"
 
 # --- pass 8's image: the minimal board, argonaut's own services (1.13.0) --------
 # ⚠ NO `services` KEY: the services are argonaut's BOOT_MINIMAL set, at the paths it
@@ -961,8 +973,8 @@ fi
 # Each assertion mirrors the x86 harness's assertion of the same name. The reasoning
 # behind each one lives there; what is new here is that it RUNS on aarch64, where
 # the syscall numbers, the seccomp allowlist and the struct layouts differ.
-_prop "config: services parsed: 39" \
-    'kybernet: config: services parsed: 39([^0-9]|$)' "$OUT1"
+_prop "config: services parsed: 40" \
+    'kybernet: config: services parsed: 40([^0-9]|$)' "$OUT1"
 # 1.7.8: the config above is padded past the old 16 KiB limit. Check the size kybernet
 # itself reports, so a fixture that shrank back under 16 KiB fails here rather than
 # proving nothing.
@@ -978,8 +990,8 @@ _prop "completed (oneshot): kyb-dep" 'completed \(oneshot\): kyb-dep' "$OUT1"
 _prop "completed (oneshot): kyb-svc, after its dependency" 'completed \(oneshot\): kyb-svc' "$OUT1"
 _prop "started: kyb-live" 'started: kyb-live' "$OUT1"
 # 23, not 24: kyb-prereq-dep is skipped, so no cgroup is ever made for it.
-_prop "removed service cgroups: 38 (every started service, torn down, a delegated one's child first)" \
-    'kybernet: removed service cgroups: 38([^0-9]|$)' "$OUT1" 'removed service cgroups'
+_prop "removed service cgroups: 39 (every started service, torn down, a delegated one's child first)" \
+    'kybernet: removed service cgroups: 39([^0-9]|$)' "$OUT1" 'removed service cgroups'
 
 # ⚠ THE LABEL IS THE PLACEMENT CHECK. svc-fixture labels its report with the leaf
 # of its OWN cgroup path, so a service whose child-side join failed (standing rule
@@ -1153,9 +1165,9 @@ else
 fi
 
 # ⚠ Standing rule 38: independent gates are independent. This pass runs
-# unconditionally, NOT inside `if [ $fail -eq 0 ]` — the reactor is the only
-# thing that executes an event-loop iteration (rule 23), and guarding it on
-# pass 1 would let any single marker failure silently skip it.
+# unconditionally, NOT inside `if [ $fail -eq 0 ]` — it is the pass that asks what
+# the event loop does (rule 23), and guarding it on pass 1 would let any single
+# marker failure silently skip it.
 echo
 echo "=== pass 2: aarch64 reactor (kybernet.harness=loop) ==="
 OUT2="${CACHE}/a64-loop.log"
@@ -1197,6 +1209,26 @@ _assert_no_panic "$OUT2" "reactor"
 # (standing rules 23 and 41): kybernet.harness=1 stops before the reactor starts.
 _prop "crash restart scheduled (not run inline)" 'restart scheduled: kyb-crash' "$OUT2" 'kyb-crash'
 _prop "the restart tick performed the relaunch" 'restarted: kyb-crash' "$OUT2" 'kyb-crash'
+# Each pause of kyb-crash against the delay argonaut asked for, 1 s and then twice the one
+# before, from PID 1's own stamps. The x86 gate says why there is no race in it (1.13.0).
+_PAUSES=$(awk '
+match($0, /\[[0-9]+\] \[(WARN|ENTER)\] kyb-crash/) {
+    ms = substr($0, RSTART + 1) / 1000000
+    if (index($0, "WARN")) { ended = ms; next }
+    if (!ended) next
+    n++; due = due ? due * 2 : 1000
+    said = said (said ? ", " : "") sprintf("%d ms of %d", ms - ended, due)
+    if (ms - ended < due - 10) soon++
+    ended = 0
+}
+END { print n + 0, soon + 0, said }' "$OUT2")
+read -r _NP _SOON _SAID <<< "$_PAUSES"
+if [ "$_NP" -ge 1 ] && [ "$_SOON" -eq 0 ]; then
+    echo "  OK: kyb-crash waited out its delay before each restart: ${_SAID}"
+else
+    echo "  FAIL: kyb-crash did not wait out its delay before each restart: ${_SAID:-no restart}"
+    fail=1
+fi
 _prop "PID 1 reaped a child it did not start (orphan)" 'reaped orphans: [1-9]' "$OUT2" 'orphan|reaped'
 # The reload path, which no gate ran until 1.9.0: kyb-hup sends SIGHUP twelve times,
 # swapping between two configs that differ only in their credential, and a reload's tree
@@ -1315,8 +1347,8 @@ fi
 _prop "the health tick ran and reported a failing check" 'health check failed: kyb-health' "$OUT2" 'health'
 # Two services, not one: with one, the probe and the kill both land near the 2 s
 # mark and whichever timer epoll reports first wins, which TCG does not order the
-# same way twice (standing rule 36). kyb-health's retries 10 keeps its deadline
-# outside the window; kyb-wdog's retries 1 gives a 1.2 s deadline.
+# same way twice (standing rule 36). kyb-health's retries 10, and a start right before the
+# reactor, keep its deadline outside the window. kyb-wdog's retries 1 gives it 1.2 s.
 _prop "the watchdog actually KILLED the unhealthy service (kyb-wdog)" 'watchdog killed: kyb-wdog' "$OUT2" \
     'watchdog|kyb-wdog'
 
@@ -1934,10 +1966,10 @@ if [ "$TPM_A64_RUN" = 1 ]; then
     # One boot on the swtpm, through the firmware. $1 data image, $2 hash image, $3 log, $4 name.
     # 1 GiB, as on x86: the board unpacks to ~40 MB of glibc tools.
     _tpm_boot() {
-        rm -f "${TW}/q.ctrl" "${TW}/swtpm.pid"
+        rm -f "${TW}/q.ctrl"
         swtpm socket --tpm2 --tpmstate "dir=${TW}/state" --ctrl "type=unixio,path=${TW}/q.ctrl" \
-            --terminate --daemon --pid "file=${TW}/swtpm.pid" > "${TW}/swtpm.log" 2>&1 || true
-        local i=0 rc=0
+            --terminate > "${TW}/swtpm.log" 2>&1 &
+        local tpm=$! i=0 rc=0
         while [ ! -S "${TW}/q.ctrl" ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
         if [ ! -S "${TW}/q.ctrl" ]; then
             echo "  FAIL: [env] swtpm did not start, so this boot has no TPM:"
@@ -1959,7 +1991,10 @@ if [ "$TPM_A64_RUN" = 1 ]; then
             -append "console=ttyAMA0 rdinit=/kyb-preinit kybernet.harness=1 panic=1" \
             -nographic -no-reboot -serial mon:stdio < /dev/null > "$3" 2>&1 || rc=$?
         boot_ended "$rc" "$4" "$TPM_TIMEOUT_S" "$3" || fail=1
-        if [ -f "${TW}/swtpm.pid" ]; then kill "$(cat "${TW}/swtpm.pid")" 2> /dev/null || true; fi
+        # Waited for, not only killed: it holds a lock on the state directory, and one that
+        # starts there before it has gone ends at once with "Could not lock access" (1.13.0).
+        kill "$tpm" 2> /dev/null || true
+        wait "$tpm" 2> /dev/null || true
         _check_qemu_env "$3"
     }
     # $1 file, $2 root hash, $3 readonly, $4 luks, $5 extra edge keys, $6 services
@@ -2022,16 +2057,15 @@ TPMCFG
             CAP="$(printf '%s' "kybernet: data volume unlocked" | sha256sum | cut -c1-64)"
             P15CAP="$(_extend "$P15" "$CAP")"
             # 2. Enrol the token on the host, to PCR 7 + the PCR 15 this root measures.
-            rm -f "${TW}/e.sock" "${TW}/e.sock.ctrl" "${TW}/e.pid"
+            rm -f "${TW}/e.sock" "${TW}/e.sock.ctrl"
             swtpm socket --tpm2 --tpmstate "dir=${TW}/state" --server "type=unixio,path=${TW}/e.sock" \
-                --ctrl "type=unixio,path=${TW}/e.sock.ctrl" --flags startup-clear --daemon \
-                --pid "file=${TW}/e.pid" > "${TW}/swtpm-e.log" 2>&1 || true
-            i=0
+                --ctrl "type=unixio,path=${TW}/e.sock.ctrl" --flags startup-clear > "${TW}/swtpm-e.log" 2>&1 &
+            tpm=$! i=0
             while [ ! -S "${TW}/e.sock" ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
             ENR="$(systemd-cryptenroll "--tpm2-device=swtpm:path=${TW}/e.sock" "--unlock-key-file=${TW}/pw" \
                 "--tpm2-pcrs=7:sha256=${P7}+15:sha256=${P15}" "${TW}/luks.img" 2>&1 || true)"
-            if [ -f "${TW}/e.pid" ]; then kill "$(cat "${TW}/e.pid")" 2> /dev/null || true; fi
-            sleep 0.3
+            kill "$tpm" 2> /dev/null || true
+            wait "$tpm" 2> /dev/null || true
             if grep -aqF "New TPM2 token enrolled" <<< "$ENR"; then
                 echo "  OK: [tpm enrol] New TPM2 token enrolled"
             else
@@ -2220,6 +2254,35 @@ done
 _prop "[password] the password reached the prompt" 'emergency shell: authenticated' "$OUT9" 'emergency|Password'
 _prop_absent "[password] it did not echo, and nobody else printed it" 'hunter2' "$OUT9"
 
+# =============================================================================
+# pass 10: PID 1 loses no exit, and SIGHUPs do not keep it from one (1.13.0)
+#
+# The x86 reap gate, whose header says what it proves: a service that traces PID 1 makes
+# others end exactly where an exit can be lost. No `kybernet.harness` here either, so this
+# is the reactor a board runs, and SIGTERM ends it.
+# =============================================================================
+echo
+echo "=== pass 10: aarch64 exits at the moments where one can be lost ==="
+OUT10="${CACHE}/a64-reap.log"
+_boot_img "$RCPIO" "console=ttyAMA0 panic=1" "$OUT10" "reap"
+_assert_no_panic "$OUT10" "reap"
+_REAP='kyb-(tracer|killed|follower|held|last)|reaped'
+_prop "SIGCHLD was served by the first read, beside a SIGHUP" 'ST\[kyb-tracer\]-SIGNAL-READS=1([^0-9]|$)' "$OUT10" "$_REAP"
+_prop "one sweep took all four that had ended, two orphans among them" 'reaped orphans: 2([^0-9]|$)' "$OUT10" "$_REAP"
+_prop "a service killed after its pid was asked about was started again" 'ST\[kyb-tracer\]-KILLED-IS-BACK=1' "$OUT10" "$_REAP"
+_prop "one that exited 0 there kept its exit code" 'ignoring exit: kyb-follower' "$OUT10" "$_REAP"
+_prop "and so did one that exited 0 when the sweep was over" 'ignoring exit: kyb-last' "$OUT10" "$_REAP"
+_got=$(grep -aoE 'service exited: [a-z-]+' "$OUT10" | sort | tr '\n' ',' || true)
+if [ "$_got" = 'service exited: kyb-follower,service exited: kyb-held,service exited: kyb-killed,service exited: kyb-last,' ]; then
+    echo "  OK: each of the four exits was reported once"
+else
+    echo "  FAIL: the exits reported were: ${_got:-none}"
+    fail=1
+fi
+_prop "the tracer ran to its end" 'ST\[kyb-tracer\]-DONE=1' "$OUT10" "$_REAP"
+_prop "SIGTERM reached the reactor" 'received SIGTERM' "$OUT10" "$_REAP"
+_prop "the board powered down under its own control" 'reboot: Power down' "$OUT10"
+
 echo
 if [ "$fail" -eq 0 ]; then
     echo "=== AARCH64 BOOT GATE: OK (kybernet-aarch64 runs as PID 1) ==="
@@ -2229,5 +2292,5 @@ echo "=== AARCH64 BOOT GATE: FAIL ==="
 echo "  logs: $OUT1"
 echo "        $OUT2"
 echo "        ${CACHE}/a64-edge-*.log, ${CACHE}/a64-auth-*.log, $OUT5, $OUT8,"
-echo "        $OUT9, $OUT9O"
+echo "        $OUT9, $OUT9O, $OUT10"
 exit 1

@@ -1,0 +1,19 @@
+{
+  "comment": "The reap pass of both boot gates: qemu/svc-fixture.cyr, do_reaprace.",
+  "boot_mode": "recovery",
+  "shutdown_timeout_ms": 3000,
+  "services": [
+    { "name": "kyb-killed", "binary": "/usr/bin/kyb-svc-fixture", "args": ["sleep", "600"],
+      "type": "simple", "restart": "on-failure" },
+    { "name": "kyb-follower", "binary": "/usr/bin/kyb-svc-fixture", "args": ["until", "kyb-killed"],
+      "type": "simple", "restart": "on-failure" },
+    { "name": "kyb-held", "binary": "/usr/bin/kyb-svc-fixture", "args": ["sleep", "600"],
+      "type": "simple", "restart": "never" },
+    { "name": "kyb-last", "binary": "/usr/bin/kyb-svc-fixture", "args": ["until", "kyb-held"],
+      "type": "simple", "restart": "on-failure" },
+    { "name": "kyb-tracer", "binary": "/usr/bin/kyb-svc-fixture",
+      "args": ["reaprace", "kyb-killed", "kyb-follower", "kyb-held", "kyb-last"],
+      "type": "simple", "restart": "never",
+      "depends_on": ["kyb-killed", "kyb-follower", "kyb-held", "kyb-last"] }
+  ]
+}

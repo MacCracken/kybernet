@@ -205,7 +205,8 @@ jobs:
             echo "ERROR: agnos-init-aarch64 e_machine=$imach, expected b700 (aarch64)"; exit 1; }
 
       - name: aarch64 execution gate
-        # ⚠ THE ONLY GATE THAT EXECUTES AARCH64 CODE. Added 1.6.13 (HIGH-9).
+        # ⚠ THE ONLY GATE THAT RUNS THE UNIT SUITE ON AARCH64. Added 1.6.13 (HIGH-9). It was
+        # the first to execute aarch64 code at all; the boot gate below came at 1.6.19.
         #
         # Before this, kybernet cross-built, e_machine-checked and PUBLISHED an
         # aarch64 artifact without ever running one aarch64 instruction of it.
@@ -303,28 +304,12 @@ jobs:
           # different runner, so name them here rather than inherit them by luck.
           sudo apt-get install -y --no-install-recommends qemu-system-arm cpio cryptsetup-bin \
             swtpm swtpm-tools tpm2-tools systemd-cryptsetup e2fsprogs kmod python3
-          # A step's log needs a login to read, and an annotation does not (1.13.0). So
-          # when the gate fails, its FAIL and ERROR lines are printed as annotations too.
-          # ⚠ GitHub keeps the first ten of a step and drops the rest. So a boot that did
-          # not end comes first, and when more than ten lines failed, one annotation holds
-          # several (%0A is a line break in it). The step keeps the gate's exit status.
-          set -o pipefail
-          rc=0
-          bash qemu/boot-test-aarch64.sh 2>&1 | tee "$RUNNER_TEMP/a64-gate.log" || rc=$?
-          if [ "$rc" -ne 0 ]; then
-            grep -aE '^ *(FAIL|ERROR):' "$RUNNER_TEMP/a64-gate.log" | tr -d '\r' \
-              | sed -e 's/%/%25/g' -e 's/^ *//' \
-              | awk '/the boot did not end within/ { line[n++] = $0; next }
-                  { rest[m++] = $0 }
-                  END {
-                    for (i = 0; i < m; i++) line[n++] = rest[i]
-                    each = int((n + 9) / 10)
-                    for (i = 0; i < n; i++)
-                      printf "%s%s", i % each ? "%0A" : (i ? "\n" : "") "::error::", line[i]
-                    if (n) print ""
-                  }' || true
-          fi
-          exit "$rc"
+          # ⚠ QEMU 10.2 and later can miss that a TPM command has been answered, or that one
+          # is to be sent, while io_uring runs its main loop: the boot stands still until
+          # something else wakes it (QEMU issue 4581, open). With io_uring off it uses epoll.
+          sudo sysctl kernel.io_uring_disabled=2
+          # ci-gate.sh prints what failed as annotations, which need no login to read.
+          bash scripts/ci-gate.sh qemu/boot-test-aarch64.sh
 
       - name: Test
         # ⚠ THE COUNT IS ASSERTED, NOT JUST "0 failed". A suite that silently
@@ -605,6 +590,8 @@ jobs:
             | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules || true
           sudo udevadm trigger --name-match=kvm || true
+          # QEMU loses TPM commands with io_uring (the aarch64 boot gate's step says more).
+          sudo sysctl kernel.io_uring_disabled=2
 
       - name: Check prerequisites
         id: prereqs
@@ -630,8 +617,8 @@ jobs:
               echo "skip=1" >> $GITHUB_OUTPUT
             else
               echo "::error::QEMU harness CANNOT RUN — missing:$missing"
-              echo "This is the only gate that boots kybernet as real PID 1. Failing rather"
-              echo "than passing silently. Set repo variable ALLOW_HARNESS_SKIP=1 to override."
+              echo "This is the only gate that boots the x86_64 kybernet as real PID 1. Failing"
+              echo "rather than passing silently. Set repo variable ALLOW_HARNESS_SKIP=1 to override."
               exit 1
             fi
           else
@@ -677,7 +664,8 @@ jobs:
           # HARNESS_STRICT: CI installs cryptsetup-bin and busybox-static, so
           # a missing fixture here means fixture GENERATION broke — which is
           # precisely the regression a silent SKIP would hide.
-          HARNESS_STRICT=1 bash qemu/boot-test.sh "${{ steps.prereqs.outputs.kernel }}" 60
+          # ci-gate.sh prints what failed as annotations, which need no login to read.
+          HARNESS_STRICT=1 bash scripts/ci-gate.sh qemu/boot-test.sh "${{ steps.prereqs.outputs.kernel }}" 60
 
   docs:
     name: Documentation

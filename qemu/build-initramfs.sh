@@ -162,8 +162,7 @@ fi
 # kyb-orphan covers the one property qemu/boot-crash-test.sh existed for:
 # reaping a child kybernet did NOT start. `sh -c 'sleep 0.2 & exit 0'` exits
 # immediately, so the backgrounded sleep is reparented to PID 1 and, 200 ms
-# later, PID 1's own reaper must collect it — reap_and_log's path, not
-# argonaut's init_reap_services.
+# later, PID 1 must collect it with waitpid(-1): argonaut knows only services.
 #
 # ⚠ The delay is 0.2 s and not 1 s deliberately: it has to outlive the boot
 # pass's ~600 ms shutdown so there is genuinely an orphan to reap, without
@@ -194,6 +193,13 @@ fi
 # poll crosses the threshold, and the reactor's health tick — 2 s under
 # `kybernet.harness=loop` — then has to act on it rather than log forever.
 #
+# ⚠ kyb-health AND kyb-hc-conf START LAST (1.13.0), after kyb-id-relay, the end of the
+# longest chain of dependencies here. argonaut's watchdog kills a service that has passed
+# no check for interval * retries + timeout since its start, 10.2 s for kyb-health and
+# 10.8 s for kyb-hc-conf, and nothing is checked before the reactor starts. On a slow
+# boot that was ten seconds after these two had started, so the watchdog killed them
+# after one check or before the first.
+#
 # kyb-seccomp is the 1.6.0 proof, and it is the fixture whose absence let a
 # fatal defect ship for three releases. `"seccomp": "basic"` did not merely
 # fail to confine — it KILLED every service it was applied to, because the
@@ -223,6 +229,12 @@ fi
 # reactor starts. Pre-1.5.4 the backoff was passed as a stop timeout and
 # discarded, so a crash-looping service was relaunched as fast as it could
 # die until max_restarts tripped.
+#
+# ⚠ IT KEEPS THE DEFAULT POLICY, a delay of 1 s that doubles, because the reactor pass
+# measures each of its pauses against that. kyb-flap fails the same way with a delay of
+# 100 ms, so that every restart tick has something to do (1.13.0): the pass also asks what
+# the last exit and the last restart spent, and needs a few of each in its five seconds.
+# From kyb-crash alone there were three or four.
 #
 # kyb-limited is the 1.5.5 proof, and it proves three things at once that
 # the pre-1.5.5 tree could not have produced:
@@ -398,6 +410,14 @@ cat > "${INITRAMFS_DIR}/etc/kybernet/config.json" << 'CFGEOF'
       "restart": "on-failure"
     },
     {
+      "name": "kyb-flap",
+      "description": "fails like kyb-crash and is started again at every restart tick: exits and restarts to judge",
+      "binary": "/bin/false",
+      "type": "simple",
+      "restart": "on-failure",
+      "restart_config": { "max_restarts": 1000, "base_delay_ms": 100, "max_delay_ms": 100 }
+    },
+    {
       "name": "kyb-limited",
       "description": "reports its own cgroup limits; depends_on kyb-live because its control case reads kyb-live's cgroup",
       "depends_on": ["kyb-live"],
@@ -435,11 +455,12 @@ cat > "${INITRAMFS_DIR}/etc/kybernet/config.json" << 'CFGEOF'
     },
     {
       "name": "kyb-health",
-      "description": "fails a TCP health check; retries 10 keeps its watchdog deadline outside the 5 s window, so the PROBE is always observed",
+      "description": "fails a TCP health check; retries 10 and a start in the last wave keep its watchdog deadline outside the 5 s window, so the PROBE is always observed",
       "binary": "/bin/sleep",
       "args": ["600"],
       "type": "simple",
       "restart": "on-failure",
+      "depends_on": ["kyb-id-relay"],
       "health_check": {
         "type": "tcp",
         "target": "127.0.0.1",
@@ -648,6 +669,7 @@ cat > "${INITRAMFS_DIR}/etc/kybernet/config.json" << 'CFGEOF'
       "args": ["sleep", "600"],
       "type": "simple",
       "restart": "never",
+      "depends_on": ["kyb-id-relay"],
       "security": { "seccomp": "basic", "no_new_privs": true, "capabilities": [] },
       "health_check": {
         "type": "command",
@@ -1349,6 +1371,17 @@ cat > "${SLOW_STAGE}/etc/kybernet/config.json" << 'SLOWEOF'
 SLOWEOF
 ( cd "$SLOW_STAGE" && find . | cpio -o -H newc 2>/dev/null | gzip > "${SCRIPT_DIR}/initramfs-slow.cpio.gz" )
 echo "  staged start-timeout fixture (start_timeout_ms=2000)"
+
+# The reap pass (1.13.0): the same tree with a config of its own, which the aarch64 gate
+# shares.
+REAP_STAGE="${SCRIPT_DIR}/initramfs-reap"
+rm -rf "$REAP_STAGE"
+cp -a "$SLOW_STAGE" "$REAP_STAGE" 2>/dev/null || {
+    mkdir -p "$REAP_STAGE"
+    ( cd "$SLOW_STAGE" && tar cf - --exclude=./dev . ) | ( cd "$REAP_STAGE" && tar xf - )
+}
+cp "${SCRIPT_DIR}/reap-board.json" "${REAP_STAGE}/etc/kybernet/config.json"
+( cd "$REAP_STAGE" && find . | cpio -o -H newc 2>/dev/null | gzip > "${SCRIPT_DIR}/initramfs-reap.cpio.gz" )
 
 # The minimal board (1.13.0). ⚠ NO `services` KEY: the services are argonaut's own
 # BOOT_MINIMAL set, at the paths argonaut runs them from. The main image boots

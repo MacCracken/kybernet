@@ -13,7 +13,7 @@ under a release or under Gated, never in a list of its own. A finished item is d
 a finished release's section goes with it. A version is for code: docs and roadmap changes
 never take one, and a comment-only item ships with a release that has code in it.
 
-**Open: 9** (`grep -c '^- \[ \]'` against this file).
+**Open: 10** (`grep -c '^- \[ \]'` against this file).
 
 ---
 
@@ -21,7 +21,7 @@ never take one, and a comment-only item ships with a release that has code in it
 
 | Release | Theme | Items | Waits on |
 |---|---|---:|---|
-| [Gated](#gated) | Unnumbered until the gate opens | 9 | hardware, a consumer, or a design |
+| [Gated](#gated) | Unnumbered until the gate opens | 10 | hardware, a consumer, or a design |
 
 **Every release:** the full release gates in CLAUDE.md, including the benchmark gate, then the
 sibling-free reproduction.
@@ -47,6 +47,13 @@ Each takes the next free number when its gate opens.
       No service reads `LISTEN_FDS`: daimon's fd-3 note is a comment. `LISTEN_PID` also
       needs the child's pid in envp, which is built before `kyb_pre_exec` runs, so kybernet
       cannot supply it through the hook. argonaut gates the same work.
+
+**Gate: argonaut keeping the exit status of a service that its orphan sweep takes.**
+
+- [ ] **Hand reaping back to argonaut.** kybernet does it itself since 1.13.0 (standing rule 54),
+      because `init_reap_services` drops the status of a service that ends between its own pid
+      probe and the `waitpid(-1)` behind it. When it matches that pid and keeps the status,
+      `reap_child` and `record_service_exit` can go. The reap pass of both harnesses decides.
 
 **Gate: a sink for service output.**
 

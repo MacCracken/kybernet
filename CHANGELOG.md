@@ -7,7 +7,7 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
-## [1.13.0] — 2026-12-25
+## [1.13.0] — 2026-12-26
 
 **A minimal board gives you a shell.** argonaut's own BOOT_MINIMAL services, daimon and the console
 agnoshi, had never been booted by any gate. Booted on 1.12.0, that board opens the emergency shell:
@@ -23,7 +23,10 @@ no random bytes, and the x86_64 binary is half its size: 1,143,360 → 565,816 B
 **The emergency password can be typed the moment its prompt shows.** Until now a line typed at once was shown
 on the console and then thrown away.
 
-Suite 1096 → 1138 (aarch64 1091 → 1133). Harness 200 → 263, aarch64 boot gate 258 → 320.
+**PID 1 loses no service's exit.** One that ended at the wrong moment was never reported and never started
+again, whatever its restart policy.
+
+Suite 1096 → 1179 (aarch64 1091 → 1174). Harness 200 → 273, aarch64 boot gate 258 → 331.
 
 ### ⚠ Check before you upgrade
 
@@ -84,6 +87,18 @@ makes it `root:root 0600`.
 
 ### Fixed
 
+- **A service that ends while PID 1 is reaping is reported and started again.** argonaut asks about each service's
+  pid and then takes every other child that has exited, and it drops the exit status of those. A service that
+  ended in between was taken there: it stayed down for good, whatever its restart policy, and the log said no more
+  than `reaped orphans: 1`. Of 422 boots with a service that fails over and over, two lost it that way. With PID 1
+  held for 60 ms in that gap it was 30 of 110, and none of 110 as it is now. kybernet's own sweep behind
+  argonaut's dropped the status of one that ended later still. That one was reported at the next exit, as failed:
+  a service that had exited 0 was started again. kybernet takes the remaining children itself now, one at a time,
+  and gives each exit and its code to the service it belongs to.
+- **SIGHUPs do not keep PID 1 from reaping.** The kernel hands out the lowest-numbered signal first, SIGHUP is 1
+  and SIGCHLD 17, and the reactor took one signal per wake. While SIGHUPs came in faster than the config reloaded,
+  no exit was seen: on a slow serial console, with one every 300 ms, for five seconds. It takes every pending
+  signal at once now.
 - **A password typed as soon as the emergency prompt shows is no longer thrown away.** kybernet wrote `Password: `
   and turned echo off after it, with the call that also discards what the terminal has already received. A
   line that came in between was echoed in clear and discarded. kybernet went on waiting, gave up after 120 s with
@@ -173,6 +188,35 @@ makes it `root:root 0600`.
   - Booted once by hand on x86_64 with the released agnoshi 2.2.0 as the session, blocked in its read:
     it was stopped, the password opened the recovery shell, and it prompted again and answered a line
     after that.
+- **A pass where services exit at the moments where an exit can be lost, on both arches.** One service of the board
+  traces PID 1 and stops it at its system calls. A SIGHUP arrives before each read of the signals. One service is
+  killed, another exits 0 and two orphans are killed when PID 1 has asked about every pid and is about to take the
+  rest. One more service is killed and one more exits 0 when it has found no more to take. The gate requires SIGCHLD
+  from the first read, both orphans from one sweep, the killed service running again, the exit code of the two that
+  exited 0, and one report of each of the four services' exits. It boots without `kybernet.harness`, which no other
+  pass does, so the reactor is the one a board has.
+  - Ten changes to the reaping, each built on its own, turn the pass red on both arches: (1) argonaut's sweep
+    back in its place, (2) a second sweep behind kybernet's, (3) no look at whose pid it was, (4) its exit code
+    lost, (5) its exit code taken for 0, (6) the exit recorded and its restart policy not asked, (7) the process
+    table's record kept, (8) one signal per read, (9) only the first signal of a read handled, (10) one child
+    taken per SIGCHLD.
+- **The reactor pass has more to judge, on a slow boot too.** It asks what the last exit, failed probe and
+  restart spent, and wants three, two and two of them in its five seconds. Its failing service is started again
+  after 1 s, 2 s and so on, which left three or four exits. A second one, with a delay of 100 ms, is started again
+  at every restart tick, about once a second, which makes eight to ten exits on a normal boot. The two services
+  with ten tries at a health check start last. argonaut's watchdog counts from a service's start and nothing is
+  probed before the reactor runs, so when a boot took ten seconds it killed them after one probe, or before the
+  first.
+- **The failing service must wait out its delay before each restart, on both arches.** The gate measures each
+  pause between PID 1's own stamps: at least 1 s, then at least 2 s.
+- **The next swtpm starts when the last one is gone.** It locks its state directory, and one that starts before the
+  killed one has let go ends at once with `Could not lock access`: 3 of 400 right after the kill. Both gates wait
+  for the process now, where they waited 0.3 s or not at all. When the killed one takes 0.4 s to go, 40 of 40 of
+  the next failed, and none of 40 does now.
+- **CI turns io_uring off for QEMU.** From 10.2 on, QEMU can lose a TPM command while io_uring runs its main loop
+  ([QEMU issue 4581](https://gitlab.com/qemu-project/qemu/-/work_items/4581), open), and the boot stands still.
+  With Ubuntu 26.04's QEMU 10.2.1, 9 of 345 boots of the aarch64 TPM board did so for 30 s or more, and none of 330
+  with io_uring off.
 - **A loopback interface that cannot be raised, on aarch64.** The intact edge board's PID 1 boots without
   CAP_NET_ADMIN. The warning must carry its errno on the console and in dmesg, and the boot must go on.
 - **Both gates type a line when its prompt is there** (`qemu/console.sh`, new). They read the guest's output as it
@@ -190,20 +234,22 @@ makes it `root:root 0600`.
   with nothing wrong in kybernet. The new clock reads less than the old one, so each budget is lower than it was, and
   as strict.
   - On aarch64 one binary took 2,515 ms on an idle host and 5,603 ms on a busy one, against a budget of 4,000. One
-    image now gives one span, busy host or not. The gate archives its image anew on every run, and over 80 images the
-    span was 1,785 to 1,899 ms. The budget is 3,300 ms.
+    image now gives one span, busy host or not. The gate archives its image anew on every run, and over 112 images the
+    span was 1,785 to 1,918 ms. The budget is 3,300 ms.
   - On x86_64 one tree took about 800 ms at best and 1,008 to 1,314 ms on a busy host, against 1,200. The best of
     three boots counted, and it could be over too. The timed boot is one of its own now, on QEMU's software engine.
-    It adds about half a minute to the gate and reads 549 to 630 ms over 36 images on two kernels. The budget is
+    It adds 11 s to the gate on an idle host and reads 543 to 630 ms over 144 images on two kernels. The budget is
     950 ms.
 - **The aarch64 gate's downloads have a time limit** and are tried again. A server that stalled held the gate until
   CI's own limit of six hours.
-- **CI shows the failed lines of the aarch64 boot gate as annotations**, which can be read without a GitHub login.
-  GitHub keeps ten for a step. A boot that did not end comes first, and when more than ten lines failed, one
-  annotation holds several.
-- **Suite +42:** ten on the password prompt, five on waiting for a killed service, nine on who is in the
-  console's group, eight on what config.json may hold, five on telling that a service has exited, three on the
-  loopback interface, one on the group id and one on the console grant.
+- **CI shows the failed lines of both boot gates as annotations** (`scripts/ci-gate.sh`), which can be read without a
+  GitHub login. GitHub keeps ten for a step. A boot that did not end comes first, and when more than ten lines
+  failed, one annotation holds several. A gate that ended before its last line gets one that says so, with the end
+  of its log.
+- **Suite +83:** 34 on the exit of a service, seven on reading several signals at once, ten on the password
+  prompt, five on waiting for a killed service, nine on who is in the console's group, eight on what config.json
+  may hold, five on telling that a service has exited, three on the loopback interface, one on the group id and one
+  on the console grant.
 - **The aarch64 boot must never seed the kernel's random pool.** The gate asserted that the pool was seeded after
   phase 1, so it held the wait in place. The boot is still starved, and a pool seeded at any time now
   means that something waited.
@@ -231,12 +277,12 @@ makes it `root:root 0600`.
 | | 1.12.0 | 1.13.0 | |
 |---|---:|---:|---:|
 | kybernet x86_64 | 1,143,360 | **565,816** | −51% |
-| kybernet aarch64 | 2,736,272 | **1,737,256** | −37% |
+| kybernet aarch64 | 2,736,272 | **1,802,792** | −34% |
 | agnos-init x86_64 | 570,288 | **71,672** | −87% |
 | agnos-init aarch64 | 2,593,408 | **1,640,432** | −37% |
 
 On x86_64 the data segment of kybernet falls from 508,128 to 32,912 B in the file and the code from 633,600 to
-529,160.
+529,120.
 
 ### Performance
 

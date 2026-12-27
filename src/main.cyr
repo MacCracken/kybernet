@@ -970,90 +970,75 @@ fn handle_sigchld() {
         return 0;
     }
 
-    # Reap tracked services first
-    var reaped = init_reap_services(g_init);
+    # The services first, by pid. proc_table_reap also ends the record of a tracked process
+    # that is not PID 1's own child, which no waitpid(-1) ever returns.
+    var probed = proc_table_reap();
+    for (var i = 0; i < vec_len(probed); i = i + 1) {
+        var pair = vec_get(probed, i);
+        var ms = init_get_service(g_init, str_data(load64(pair)));
+        if (ms != 0) { handle_service_exit(ms, load64(pair + 8)); }
+    }
 
-    # ⚠ THIS IS WHERE ORPHANS ARE ACTUALLY COLLECTED, AND UNTIL 1.6.12 THE COUNT
-    # WAS THROWN AWAY TWICE. `init_reap_services` calls
-    # `proc_table_reap_orphans_into()` internally — `waitpid(-1, WNOHANG)` in a
-    # loop — so by the time `reap_and_log()` runs at the bottom of this function
-    # there is nothing left for it to find. argonaut discarded the count
-    # (fixed in 1.13.8's `init_last_orphan_count`) and kybernet had no way to ask,
-    # so a reparented child was reaped correctly and INVISIBLY: `qemu/boot-test.sh`
-    # carried a `kyb-orphan` fixture whose whole property was documented as
-    # "NOT ASSERTED" for eleven releases because nothing observable came out of it.
+    # Then every other child that has exited: what a service left behind is PID 1's to reap,
+    # and so is a service that ended since its pid was asked for. ⚠ NEVER init_reap_services
+    # HERE, NOR A SECOND waitpid(-1) (1.13.0): either takes such a service and forgets which
+    # one it was. See reap_child.
     #
-    # Reaping orphans is half of what an init exists to do. It is now logged, which
-    # is what makes it gateable.
-    var orphans = init_last_orphan_count();
+    # The orphans are counted and logged, which is what makes them gateable. Until 1.6.12
+    # they were reaped without a word.
+    var orphans = 0;
+    var ended[16];
+    while (reap_child(g_init, g_notify_names, &ended) > 0) {
+        if (load64(&ended) == 0) {
+            orphans = orphans + 1;
+        } else {
+            handle_service_exit(load64(&ended), load64(&ended + 8));
+        }
+    }
     if (orphans > 0) {
         klog2("reaped orphans: ", _u64_str(orphans));
     }
+    return 0;
+}
 
-    var rlen = vec_len(reaped);
-    for (var ri = 0; ri < rlen; ri = ri + 1) {
-        var entry = vec_get(reaped, ri);
-        var name = load64(entry);
-        var exit_code = load64(entry + 8);
-        var action = load64(entry + 16);
+# A service has ended: record it, say so, and do what its restart policy asks for.
+fn handle_service_exit(ms, exit_code) {
+    var action = record_service_exit(g_init, ms, exit_code);
+    # argonaut's names are Str (boxed); kybernet's logging and cgroup paths take cstrs.
+    var name_cs = str_data(svc_def_name(managed_svc_def(ms)));
+    klog2("service exited: ", name_cs);
+    slog("warn", name_cs);
 
-        # argonaut returns service names as Str (boxed); kybernet's
-        # logging path expects cstr. Same fix as the 1.1.4 boot-stage
-        # `desc` patch — that one was point-only, this pass closes the
-        # rest of the surface (handle_sigchld, start_services, health,
-        # watchdog).
-        var name_cs = str_data(name);
-        klog2("service exited: ", name_cs);
-        slog("warn", name_cs);
-
-        if (action != 0) {
-            var action_type = load64(action);
-            if (action_type == CRASH_RESTART) {
-                var delay = load64(action + 8);
-                # ENQUEUE, do not restart here. argonaut computed `delay`
-                # as an exponential backoff; restarting synchronously threw
-                # it away and relaunched a crash-looping service as fast as
-                # it could die. The reactor's restart tick performs the
-                # actual relaunch once the delay has elapsed — see
-                # src/lib/restart_queue.cyr. 1.5.4.
-                if (restart_queue_push(name_cs, monotonic_ms() + delay) == 1) {
-                    klog2("  restart scheduled: ", name_cs);
-                }
-            } elif (action_type == CRASH_GIVE_UP) {
-                var reason = load64(action + 16);
-                klog2("  giving up on: ", name_cs);
-                if (reason != 0) {
-                    klog2("  reason: ", str_data(reason));
-                }
-                # The service will not be restarted, so its cgroup is dead
-                # weight — and not necessarily EMPTY: the main process
-                # exited, but anything it forked is still in there and still
-                # counted against the slice. Kill the remainder, then remove
-                # the directory. Before 1.5.3 neither call had a production
-                # call site at all, so give-up left a populated cgroup behind
-                # for the life of the system. 1.4.2 audit LOW.
-                kill_cgroup(name_cs);
-                remove_service_cgroup(name_cs);
-            } elif (action_type == CRASH_IGNORE) {
-                klog2("  ignoring exit: ", name_cs);
-            }
+    var action_type = load64(action);
+    if (action_type == CRASH_RESTART) {
+        var delay = load64(action + 8);
+        # ENQUEUE, do not restart here. argonaut computed `delay`
+        # as an exponential backoff; restarting synchronously threw
+        # it away and relaunched a crash-looping service as fast as
+        # it could die. The reactor's restart tick performs the
+        # actual relaunch once the delay has elapsed — see
+        # src/lib/restart_queue.cyr. 1.5.4.
+        if (restart_queue_push(name_cs, monotonic_ms() + delay) == 1) {
+            klog2("  restart scheduled: ", name_cs);
         }
+    } elif (action_type == CRASH_GIVE_UP) {
+        var reason = load64(action + 16);
+        klog2("  giving up on: ", name_cs);
+        if (reason != 0) {
+            klog2("  reason: ", str_data(reason));
+        }
+        # The service will not be restarted, so its cgroup is dead
+        # weight — and not necessarily EMPTY: the main process
+        # exited, but anything it forked is still in there and still
+        # counted against the slice. Kill the remainder, then remove
+        # the directory. Before 1.5.3 neither call had a production
+        # call site at all, so give-up left a populated cgroup behind
+        # for the life of the system. 1.4.2 audit LOW.
+        kill_cgroup(name_cs);
+        remove_service_cgroup(name_cs);
+    } elif (action_type == CRASH_IGNORE) {
+        klog2("  ignoring exit: ", name_cs);
     }
-
-    # Reap orphaned zombies — children of a process that already exited, now
-    # reparented to PID 1. Reaping them is half of what an init exists to do.
-    #
-    # ⚠ THIS IS THE BACKSTOP, NOT THE PRIMARY PATH, AND IT NORMALLY FINDS
-    # NOTHING. argonaut's `init_reap_services` above already ran
-    # `waitpid(-1, WNOHANG)` to exhaustion, so once `g_init` is set IT collects
-    # the orphans and this call is a no-op — the count is logged up there from
-    # `init_last_orphan_count()` (argonaut 1.13.8). This stays because the
-    # window where kybernet gets here first is real: before `g_init` is set
-    # (phases 1-7), and if argonaut's sweep ever stops running. On those paths a
-    # reaped orphan leaves a `reaped pid=N exit=C` line instead of vanishing,
-    # which is why `reap_and_log` replaced the silent `reap_zombies()`. 1.6.1,
-    # 1.6.12.
-    reap_and_log();
     return 0;
 }
 
@@ -1578,7 +1563,7 @@ fn handle_restart_tick() {
 # readiness notification arrives exactly during the starting window, so
 # filtering to RUNNING only — which is what argonaut's own expected-pid set at
 # init.cyr:843 does — would reject every READY=1 that mattered.
-# Cached service-name vec for attribution.
+# Cached service-name vec for attribution. handle_sigchld walks it too (1.13.0).
 #
 # ⚠ THIS CACHE IS THE FIX FOR A LEAK THIS RELEASE ALMOST SHIPPED. The first
 # version called `init_service_names(g_init)` per datagram — and that is
@@ -2120,9 +2105,11 @@ fn kybernet_run() {
             var tok = event_token(ev);
             switch (tok) {
                 case 1: {
-                    var sig_t, sig_v = read_signal(g_sfd);
+                    var sig_t, sig_v = read_signals(g_sfd);
                     if (is_ok(sig_t) == 1) {
-                        handle_signal(result_unwrap(sig_t, sig_v));
+                        for (var si = 0; si < sig_v; si = si + 1) {
+                            handle_signal(signal_at(si));
+                        }
                     }
                 }
                 case 2: {

@@ -43,9 +43,18 @@ fn signalfd_raw(sfd_tag, sfd_val) {
     return result_unwrap(sfd_tag, sfd_val);
 }
 
-# Read signal info from signalfd
-# signalfd_siginfo struct is 128 bytes, signal number at offset 0 (u32)
-# Returns: Result — Ok(signum), or Err(errno) when the read failed.
+# Read every signal that waits on the signalfd, in one go. Returns a Result: Ok(how many),
+# each then read with signal_at(), or Err(errno) when the read failed.
+#
+# ⚠ ALL OF THEM, NOT ONE PER WAKE (1.13.0). The kernel hands pending signals out lowest
+# number first, and SIGHUP (1) is below SIGCHLD (17). The reactor took one signal per wake,
+# so while SIGHUPs came in faster than PID 1 reloaded its config, every wake found another
+# and no exit was reaped until they stopped. In one read each pending signal has its turn,
+# however fast another kind arrives.
+#
+# signalfd_siginfo is 128 bytes with the signal's number in its first u32. The kernel
+# keeps one of each kind for the process and one for the thread, so the five handled
+# signals make at most ten, and only whole records are ever read.
 #
 # ⚠ A RESULT, NOT AN OPTION, SINCE 1.7.0. This returned Some(signum) / None(),
 # which is legal: a nullary variant returns its tag alone (lib/tagged.cyr).
@@ -55,14 +64,19 @@ fn signalfd_raw(sfd_tag, sfd_val) {
 # arches found the None path correct, so it was a false positive, but a warning
 # that is always there is one nobody reads. Both Result variants carry a payload,
 # and a failed read now says why (EAGAIN, EBADF) instead of looking like "no
-# signal". signalfd never returns a short read, so n in 0..3 is EIO.
-fn read_signal(sfd) {
-    var buf[128];
-    var n = sys_read(sfd, &buf, 128);
-    if (n >= 4) { return Ok(load32(&buf)); }
+# signal".
+enum SignalBatch { SIGINFO_SIZE = 128; SIGNAL_BATCH_BYTES = 1280; }
+var _sig_batch: u8[1280];
+
+fn read_signals(sfd) {
+    var n = sys_read(sfd, &_sig_batch, SIGNAL_BATCH_BYTES);
+    if (n >= SIGINFO_SIZE) { return Ok(n / SIGINFO_SIZE); }
     if (n < 0) { return Err(0 - n); }
     return Err(EIO);
 }
+
+# The number of the i-th signal of the last read_signals().
+fn signal_at(i) { return load32(&_sig_batch + i * SIGINFO_SIZE); }
 
 # Classify signal — returns a meaningful constant
 enum SignalClass {

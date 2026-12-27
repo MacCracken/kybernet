@@ -25,9 +25,10 @@ kybernet as real PID 1:
 bash qemu/boot-test.sh
 ```
 
-It needs KVM. It is the only gate that executes a real boot, a reactor
-iteration, and the verified-boot and emergency-auth paths — several defects in
-this repo's history were invisible to every other gate.
+It needs KVM. It and `qemu/boot-test-aarch64.sh`, which needs none, are the only
+gates that execute a real boot, a reactor iteration, and the verified-boot and
+emergency-auth paths — several defects in this repo's history were invisible to
+every other gate.
 
 A version bump additionally runs `bash scripts/bench-history.sh`, which gates
 on a ≥15% per-benchmark regression. Sub-30ns benchmarks in this suite move on

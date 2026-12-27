@@ -24,7 +24,7 @@
 #   "started: kyb-live"              — a LIVE service, so a cgroup is really
 #                                      created and the pid moved into it
 #                                      (a completed oneshot correctly gets none)
-#   "removed service cgroups: 39"    — the shutdown sweep killed and rmdir'd them
+#   "removed service cgroups: 40"    — the shutdown sweep killed and rmdir'd them
 #
 #     ⚠ NINE of NINE. This said EIGHT from 1.5.3 to 1.6.1, with a comment
 #     arguing the shortfall was correct: kyb-orphan backgrounds a child, this
@@ -188,12 +188,13 @@ fi
 # standing rule 43 exactly, reintroduced by the release that cites it: a stale
 # artifact does not merely hide a defect, it forges the evidence that no defect
 # exists. The list could not fail to go stale, because nothing tied it to the
-# directory it was describing. `${SCRIPT_DIR}/*.cyr` cannot forget the next one.
+# directory it was describing. `${SCRIPT_DIR}/*.cyr` cannot forget the next one, nor
+# `*.json` a board's config.
 _initramfs_stale() {
     [ ! -f "$INITRAMFS" ] && return 0
     local f
     for f in "${PROJECT_DIR}/build/kybernet" "${PROJECT_DIR}/build/agnos-init" "${PROJECT_DIR}/cyrius.cyml" \
-             "${SCRIPT_DIR}/build-initramfs.sh" "${SCRIPT_DIR}"/*.cyr; do
+             "${SCRIPT_DIR}/build-initramfs.sh" "${SCRIPT_DIR}"/*.cyr "${SCRIPT_DIR}"/*.json; do
         [ -e "$f" ] && [ "$f" -nt "$INITRAMFS" ] && return 0
     done
     # The TPM board stages the booted kernel's own modules (1.11.0).
@@ -358,13 +359,13 @@ for marker in \
     "kybernet: services started" \
     "kybernet: harness done" \
     "kybernet: shutdown" \
-    "kybernet: config: services parsed: 40" \
+    "kybernet: config: services parsed: 41" \
     "kybernet:   completed (oneshot): kyb-dep" \
     "kybernet:   completed (oneshot): kyb-svc" \
     "kybernet: boot: skipped (not applicable): Start udev device manager" \
     "kybernet:   started: kyb-live" \
     "kybernet:   completed (oneshot): kyb-id-relay" \
-    "kybernet: removed service cgroups: 39"; do
+    "kybernet: removed service cgroups: 40"; do
     if grep -aqF "$marker" <<< "$RUNTIME_OUT"; then
         echo "  OK: $marker"
     else
@@ -1048,8 +1049,8 @@ fi
 # The stamps are the guest kernel's own, from its `Run /sbin/init` to its `reboot: Power
 # down`: all of PID 1 and none of the kernel's boot. loglevel=7 is what shows them.
 #
-# 950 ms against 549 to 630 over 36 images, on Ubuntu 26.04's azure kernel and on Arch's,
-# at load 23 to 47. That is the room 1200 ms left the 800: a boot that takes 0.32 to 0.4 s
+# 950 ms against 543 to 630 over 144 images, on Ubuntu 26.04's azure kernel and on Arch's,
+# at load 1 to 47. That is the room 1200 ms left the 800: a boot that takes 0.32 to 0.4 s
 # longer fails.
 ICOUNT="shift=1,sleep=off"
 timeout "$TIMED_TIMEOUT_S" qemu-system-x86_64 \
@@ -1115,7 +1116,7 @@ fi
 # ⚠ NOT GUARDED ON `$fail`. Until 1.6.1 this whole block sat inside
 # `if [ $fail -eq 0 ]`, so ANY pass-1 marker failure silently skipped it —
 # and pass 1 has ~25 assertions, several of which have been flaky. Standing
-# rule 23 exists because this is the ONLY gate that executes a reactor
+# rule 23 exists because this was then the ONLY gate that executed a reactor
 # iteration; making it conditional on everything else passing meant the
 # rule was one unrelated failure away from not being enforced, with no
 # line in the output saying so. It is a separate boot with its own log and
@@ -1179,6 +1180,28 @@ else
     echo "  FAIL: restart tick never relaunched kyb-crash"
     fail=1
 fi
+# And no sooner than the delay argonaut asked for: 1 s, then twice the one before (1.13.0).
+# PID 1 stamps both ends, [WARN] at the exit and [ENTER] at the relaunch. A slow boot can
+# only make a pause longer, so the least it may be is no race (standing rule 36). The 10 ms
+# are for the stamp and the queue, which read different clocks.
+_PAUSES=$(awk '
+match($0, /\[[0-9]+\] \[(WARN|ENTER)\] kyb-crash/) {
+    ms = substr($0, RSTART + 1) / 1000000
+    if (index($0, "WARN")) { ended = ms; next }
+    if (!ended) next
+    n++; due = due ? due * 2 : 1000
+    said = said (said ? ", " : "") sprintf("%d ms of %d", ms - ended, due)
+    if (ms - ended < due - 10) soon++
+    ended = 0
+}
+END { print n + 0, soon + 0, said }' <<< "$LOOP_OUT")
+read -r _NP _SOON _SAID <<< "$_PAUSES"
+if [ "$_NP" -ge 1 ] && [ "$_SOON" -eq 0 ]; then
+    echo "  OK: kyb-crash waited out its delay before each restart: ${_SAID}"
+else
+    echo "  FAIL: kyb-crash did not wait out its delay before each restart: ${_SAID:-no restart}"
+    fail=1
+fi
 
 # 1.6.1 — the health-check and watchdog tick BODIES actually execute.
 #
@@ -1205,24 +1228,22 @@ fi
 # kyb-health has retries 10 (deadline 10.2 s, outside the window), so its probe
 # is always what acts first, and kyb-wdog has retries 1, so its kill is always
 # observed. Each assertion now has one service and no ordering to depend on.
+# ⚠ THE DEADLINE RUNS FROM THE SERVICE'S START, NOT THE REACTOR'S. On a slow boot the two
+# were ten seconds apart until 1.13.0, and kyb-health was killed inside the window after
+# one probe. It starts in the last wave now, right before the reactor.
+#
 # 1.6.1 — PID 1 reaps a child it did not start.
 #
-# kyb-orphan backgrounds `sleep 1` and exits, so the sleep is reparented
-# to init and must be collected by reap_and_log (src/lib/reaper.cyr) on
-# SIGCHLD — a different path from argonaut's init_reap_services, which
-# only knows about managed services. This is the property
+# kyb-orphan backgrounds `sleep 0.2` and exits, so the sleep is reparented
+# to init and must be collected by reap_child (src/lib/reaper.cyr) on
+# SIGCHLD, as a child that is no service's. This is the property
 # qemu/boot-crash-test.sh was written for; that script booted with
 # -m 256M, which audit rule 8 says fails alloc_init outright, so it has
 # been retired in favour of asserting it here where it actually runs.
 # ⚠ ASSERTED AT LAST, IN THE REACTOR PASS, AFTER ELEVEN RELEASES OF
 # "NOT ASSERTED". The fixture exercised the orphan path from 1.6.1 but
-# nothing observable came out of it: argonaut's init_reap_services calls
-# proc_table_reap_orphans_into(), which does waitpid(-1, WNOHANG) in a
-# loop, and it DISCARDED the count — and it runs before kybernet's own
-# reaper, so reap_and_log finds nothing left and stays silent too. The
-# count was thrown away twice and the property was untestable from here.
-# argonaut 1.13.8 added init_last_orphan_count(); kybernet 1.6.12 reads it
-# in handle_sigchld and logs "reaped orphans: N".
+# nothing observable came out of it, because the count was thrown away.
+# Since 1.6.12 handle_sigchld logs "reaped orphans: N".
 #
 # ⚠ IT IS ASSERTED IN THE REACTOR PASS AND NOT THE BOOT PASS, WHICH IS
 # STANDING RULE 41. handle_sigchld is reachable from exactly one place:
@@ -1234,8 +1255,7 @@ fi
 if grep -aqE "reaped orphans: [1-9]" <<< "$LOOP_OUT"; then
     echo "  OK: PID 1 reaped a child it did not start (orphan count surfaced)"
 else
-    echo "  FAIL: no orphan reap observed — kyb-orphan's child was not collected,"
-    echo "        or init_last_orphan_count() is not being read (argonaut >= 1.13.8)"
+    echo "  FAIL: no orphan reap observed: kyb-orphan's child was not collected"
     echo "$LOOP_OUT" | grep -aiE 'orphan|reaped' | head -5 || true
     fail=1
 fi
@@ -1647,6 +1667,61 @@ else
 fi
 
 # ============================================================
+# Reap gate (1.13.0) — PID 1 loses no exit, and SIGHUPs do not keep it from one.
+#
+# A service of this board traces PID 1 and makes others end exactly where an exit can be
+# lost: qemu/svc-fixture.cyr says which three moments, at do_reaprace. Before 1.13.0 the
+# killed service stayed down for good, with no line in the log, and no exit was reaped
+# while SIGHUPs kept coming. Two orphans end with the first two services, and one sweep has
+# to take all four.
+#
+# ⚠ IT BOOTS WITH NO `kybernet.harness`, THE ONLY PASS THAT DOES. So the reactor is the one
+# a board has: it blocks until something happens, and SIGTERM ends it. Nothing here depends
+# on how much fits into a window.
+# ============================================================
+REAP_INITRD="${SCRIPT_DIR}/initramfs-reap.cpio.gz"
+echo ""
+echo "=== reap gate (exits at the moments where one can be lost) ==="
+if [ ! -f "$REAP_INITRD" ]; then
+    _skip_or_fail "no reap fixture (whether PID 1 loses an exit is ungated)"
+else
+    REAP_LOG=$(mktemp /tmp/kybernet-reap.XXXXXX.log)
+    timeout "$TIMEOUT" qemu-system-x86_64 \
+        -kernel "$KERNEL" -initrd "$REAP_INITRD" \
+        -append "console=ttyS0 panic=5 rdinit=/sbin/init loglevel=3" \
+        $ACCEL_FLAGS -m 512M -nographic -no-reboot \
+        -serial mon:stdio > "$REAP_LOG" 2>&1 || boot_ended "$?" "reap" "$TIMEOUT" "$REAP_LOG" || fail=1
+    REAP_OUT=$(cat -v "$REAP_LOG" | tr '\r' '\n')
+    rm -f "$REAP_LOG"
+    _assert_no_panic "$REAP_OUT" "reap"
+    for want in \
+        'ST[kyb-tracer]-SIGNAL-READS=1' \
+        'reaped orphans: 2' \
+        'ST[kyb-tracer]-KILLED-IS-BACK=1' \
+        'ignoring exit: kyb-follower' \
+        'ignoring exit: kyb-last' \
+        'ST[kyb-tracer]-DONE=1' \
+        'received SIGTERM' \
+        'kybernet: shutdown'; do
+        if grep -aqF "$want" <<< "$REAP_OUT"; then
+            echo "  OK: reap: $want"
+        else
+            echo "  FAIL: reap: no $want"
+            echo "$REAP_OUT" | grep -aE 'kyb-(tracer|killed|follower|held|last)|reaped' | tail -14 || true
+            fail=1
+        fi
+    done
+    got=$(grep -aoE 'service exited: [a-z-]+' <<< "$REAP_OUT" | sort | tr '\n' ',' || true)
+    want='service exited: kyb-follower,service exited: kyb-held,service exited: kyb-killed,service exited: kyb-last,'
+    if [ "$got" = "$want" ]; then
+        echo "  OK: reap: each of the four exits was reported once"
+    else
+        echo "  FAIL: reap: the exits reported were: ${got:-none}"
+        fail=1
+    fi
+fi
+
+# ============================================================
 # Minimal-board gate (1.13.0) — argonaut's own BOOT_MINIMAL services, and a console
 # shell that somebody types into.
 #
@@ -1922,10 +1997,10 @@ else
     # boots logged "Initramfs unpacking failed: write error" and ran on a partial tree.
     # 1 GiB failed 0 of 6. _tpm_unpacked checks every boot in case the image outgrows it.
     _tpm_boot() {
-        rm -f "${TW}/q.ctrl" "${TW}/swtpm.pid"
+        rm -f "${TW}/q.ctrl"
         swtpm socket --tpm2 --tpmstate "dir=${TW}/state" --ctrl "type=unixio,path=${TW}/q.ctrl" \
-            --terminate --daemon --pid "file=${TW}/swtpm.pid" > "${TW}/swtpm.log" 2>&1 || true
-        local i=0 hung=0
+            --terminate > "${TW}/swtpm.log" 2>&1 &
+        local tpm=$! i=0 hung=0
         while [ ! -S "${TW}/q.ctrl" ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
         # On stderr, so it reaches the log rather than the captured boot: without it a
         # swtpm that never started reads as a wall of missing kybernet markers (rule 50).
@@ -1942,7 +2017,10 @@ else
             $ACCEL_FLAGS -m 1024M -nographic -no-reboot -serial mon:stdio < /dev/null > "${TW}/boot.log" 2>&1 \
             || boot_ended "$?" "$4" "$TIMEOUT" "${TW}/boot.log" || hung=1
         cat -v "${TW}/boot.log" | tr '\r' '\n'
-        if [ -f "${TW}/swtpm.pid" ]; then kill "$(cat "${TW}/swtpm.pid")" 2>/dev/null || true; fi
+        # Waited for, not only killed: it holds a lock on the state directory, and one that
+        # starts there before it has gone ends at once with "Could not lock access" (1.13.0).
+        kill "$tpm" 2>/dev/null || true
+        wait "$tpm" 2>/dev/null || true
         return "$hung"
     }
     # $1 file, $2 root hash, $3 readonly, $4 luks, $5 extra edge keys, $6 services
@@ -2003,15 +2081,15 @@ TPMCFG
             CAP=$(printf '%s' "kybernet: data volume unlocked" | sha256sum | cut -c1-64)
             P15CAP=$(_extend "$P15" "$CAP")
             # 2. Enrol the token on the host, to PCR 7 + the PCR 15 this root measures.
-            rm -f "${TW}/e.sock" "${TW}/e.sock.ctrl" "${TW}/e.pid"
+            rm -f "${TW}/e.sock" "${TW}/e.sock.ctrl"
             swtpm socket --tpm2 --tpmstate "dir=${TW}/state" --server "type=unixio,path=${TW}/e.sock" \
-                --ctrl "type=unixio,path=${TW}/e.sock.ctrl" --flags startup-clear --daemon \
-                --pid "file=${TW}/e.pid" > "${TW}/swtpm-e.log" 2>&1 || true
+                --ctrl "type=unixio,path=${TW}/e.sock.ctrl" --flags startup-clear > "${TW}/swtpm-e.log" 2>&1 &
+            tpm=$!
             i=0; while [ ! -S "${TW}/e.sock" ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
             ENR=$(systemd-cryptenroll "--tpm2-device=swtpm:path=${TW}/e.sock" "--unlock-key-file=${TW}/pw" \
                 "--tpm2-pcrs=7:sha256=${P7}+15:sha256=${P15}" "${TW}/luks.img" 2>&1 || true)
-            if [ -f "${TW}/e.pid" ]; then kill "$(cat "${TW}/e.pid")" 2>/dev/null || true; fi
-            sleep 0.3
+            kill "$tpm" 2>/dev/null || true
+            wait "$tpm" 2>/dev/null || true
             if grep -aqF "New TPM2 token enrolled" <<< "$ENR"; then
                 echo "  OK: [tpm enrol] New TPM2 token enrolled"
             else

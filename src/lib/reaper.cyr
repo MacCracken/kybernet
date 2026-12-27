@@ -2,6 +2,10 @@
 # Requires: agnosys/syscalls.cyr, vec.cyr, tagged.cyr
 #
 # PID 1 must reap all orphaned children to prevent zombies.
+#
+# Two reapers. From the moment services exist, reap_child() takes one child at a time and
+# says which service it was. reap_zombies() is for the time before that: it logs a pid and
+# an exit code, which is all there is to say then.
 # Matches Rust: reap_zombies() -> Vec<(u32, i32)>
 
 # Reaped process info
@@ -107,3 +111,76 @@ fn reap_and_log() {
 # Reaping outcomes are reported by reap_and_log's own klog lines; a predicate
 # nobody consults is a claim the tree cannot back up.
 
+# ================================================================
+# Exits of services
+# ================================================================
+
+# The exit code of a wait status, as argonaut's crash policy takes it: what the process
+# passed to exit, or -1 for one that a signal ended.
+fn wait_exit_code(status) {
+    if (WIFEXITED(status) == 1) { return WEXITSTATUS(status); }
+    return 0 - 1;
+}
+
+# The service whose process this is, or 0. `names` holds every service's name (cstrs, what
+# init_service_names gives). A service that named another process with MAINPID= has two:
+# the one argonaut started and the one it named. Allocates nothing.
+fn service_by_pid(init, names, pid) {
+    if (pid <= 0 || names == 0) { return 0; }
+    for (var i = 0; i < vec_len(names); i = i + 1) {
+        var ms = init_get_service(init, vec_get(names, i));
+        if (ms == 0) { continue; }
+        if (managed_svc_pid(ms) == pid) { return ms; }
+        if (proc_table_pid(svc_def_name(managed_svc_def(ms))) == pid) { return ms; }
+    }
+    return 0;
+}
+
+# Reap one child that has exited. Returns its pid, or 0 when there is none, and fills
+# `out`, 16 bytes: the service it was (0 for a process PID 1 did not start) and its exit
+# code.
+#
+# ⚠ WHOEVER REAPS A SERVICE HAS ITS ONLY EXIT STATUS (1.13.0). argonaut's
+# init_reap_services asks about each service's pid first and then takes whatever is left
+# with waitpid(-1), and it drops the statuses of that second step. A service that ended
+# between the two was marked stopped: no "service exited", no restart, ever. So PID 1
+# does that second step itself, here, and gives every exit back to its service.
+fn reap_child(init, names, out) {
+    var st[8];
+    store64(&st, 0);
+    var pid = sys_waitpid(0 - 1, &st, WNOHANG);
+    if (pid <= 0) { return 0; }
+    store64(out, service_by_pid(init, names, pid));
+    store64(out + 8, wait_exit_code(load32(&st)));
+    return pid;
+}
+
+# The CrashAction of the last exit: type, delay, reason. One, because exits are handled
+# one at a time, and the arena is never reset.
+var _exit_action: i64[3];
+
+# Record that the service `ms` ended with `code`, and return what argonaut's restart
+# policy says to do about it (a CrashAction, valid until the next call). It is what
+# init_reap_services does for an exit it has the status of.
+fn record_service_exit(init, ms, code) {
+    var sd = managed_svc_def(ms);
+    proc_table_remove(svc_def_name(sd));
+    # Before the policy is asked: a run that was long enough clears the restart count.
+    managed_svc_settle_restarts(ms, monotonic_ms());
+    managed_svc_set_pid(ms, 0);
+    var event = EVT_STOPPED_OK;
+    if (code == 0) {
+        managed_svc_set_state(ms, STATE_STOPPED);
+    } else {
+        managed_svc_set_state(ms, STATE_FAILED);
+        event = EVT_CRASH_DETECTED;
+        sakshi_warn(str_data(svc_def_name(sd)), str_len(svc_def_name(sd)));
+    }
+    var disk = init_audit_log_persistent(init);
+    if (disk != 0) {
+        audit_log_record_persistent(disk, str_data(svc_def_name(sd)), event);
+    } else {
+        audit_log_record_str(init_audit_log(init), svc_def_name(sd), event);
+    }
+    return on_service_crash_into(ms, code, &_exit_action);
+}

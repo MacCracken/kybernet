@@ -433,16 +433,12 @@ fn seccomp_basic_service() {
     # mkdir, rmdir, unlink, symlink, link, rename, chmod and fchownat all have
     # stdlib wrappers on x86_64 too — and their aarch64 *at forms are NOT on
     # the list, so the rule excludes them without needing a judgement call.
-    # Filesystem MUTATION is the confinement this profile sells; the harness
-    # probes exactly that by asserting mkdirat is denied — ⚠ at RUNTIME on
-    # x86_64 only, because that is the only architecture any gate boots. The
-    # aarch64 column of this table is verified against the kernel numbers and
-    # built by the cross-build, but no gate has ever LOADED a seccomp filter on
-    # aarch64, so "denied on both arches" would be a claim about a table rather
-    # than about behaviour. Standing rule 44 is the general form of that
-    # distinction; closing it means a seccomp arm in
-    # scripts/aarch64-exec-gate.sh, which qemu/seccomp-fixture.cyr is already
-    # arch-neutral enough to serve.
+    # Filesystem MUTATION is the confinement this profile sells; both boot
+    # gates probe exactly that, with qemu/seccomp-fixture.cyr under a loaded
+    # filter, by asserting mkdirat is denied. Until the aarch64 boot gate ran
+    # services (1.7.2) only x86_64 did so at RUNTIME, and "denied on both
+    # arches" was a claim about this table rather than about behaviour.
+    # Standing rule 44 is the general form of that distinction.
     # readlink is out for the same mechanical reason (readlinkat is not
     # allowed), which also keeps the static-glibc denial the 1.6.0 note
     # describes exactly where it was.

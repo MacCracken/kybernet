@@ -79,7 +79,7 @@ for cand in qemu-aarch64 qemu-aarch64-static; do
 done
 if [ -z "$QEMU" ]; then
     echo "::error::no qemu-aarch64 user-mode emulator found"
-    echo "  This is the ONLY gate that executes aarch64 code, and kybernet"
+    echo "  This is the only gate that runs the unit suite on aarch64, and kybernet"
     echo "  publishes an aarch64 release artifact. Refusing to pass without it."
     echo "  Debian/Ubuntu: apt-get install -y qemu-user"
     echo "  Arch:          pacman -S qemu-user"

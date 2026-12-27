@@ -30,7 +30,7 @@ argonaut-side defects reachable from kybernet's boot path.
 
 What the split actually buys is that the service-management logic is
 independently tested (2,124 assertions in argonaut's own suite at 1.21.0, against
-kybernet's 1,123) and independently versioned, so a change there is reviewed and
+kybernet's 1,179) and independently versioned, so a change there is reviewed and
 gated on its own before kybernet pins the tag. That is real value — it is just
 not fault isolation.
 
@@ -77,7 +77,7 @@ All under `src/lib/`, included by `src/main.cyr`.
 | `console_io.cyr` | The emergency password prompt, the bounded line read, integer formatting |
 | `termios.cyr` | Console echo suppression — hand-rolled ioctl/termios (1.5.8) |
 | `signals.cyr` | signalfd for SIGCHLD, SIGTERM, SIGINT, SIGHUP, SIGPWR |
-| `reaper.cyr` | Zombie reaping via `sys_waitpid(-1, WNOHANG)` |
+| `reaper.cyr` | Zombie reaping via `sys_waitpid(-1, WNOHANG)`, and which service each exit was |
 | `mount.cyr` | Essential filesystems, data-driven mount table; the mount-table cache, read with the stdlib's `file_read_whole_into` up to 1 MiB (1.7.11; kybernet's own `read_whole.cyr` from 1.7.8) |
 | `cgroup.cyr` | Cgroup v2: controllers, create, limits, delegation, move, kill, wait until empty, cleanup (children first) |
 | `loopback.cyr` | Raises `lo`, so a service on 127.0.0.1 can be reached and probed (1.13.0) |

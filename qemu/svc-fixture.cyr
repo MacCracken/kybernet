@@ -59,6 +59,12 @@
 #   until <service>  stay up until that service has run and gone, then exit 0: a service
 #                    that ends with its last client (1.13.0). It runs as root, because a
 #                    service's cgroup is closed to others.
+#   reaprace <killed> <follower> <held> <last>  make other services end at the two moments
+#                    of PID 1's sweep where an exit can be lost, two orphans of its own with
+#                    the first of them, and SIGHUPs arrive faster than it reloads (1.13.0).
+#                    It runs as root and traces PID 1, so each of these is where it has to be
+#                    on every boot, whatever the machine does. See do_reaprace. It ends the
+#                    boot itself, with SIGTERM to PID 1.
 #
 # EMERGENCY SHELL (1.7.3) — started AS /usr/bin/agnoshi, i.e. with that argv[0], this
 # is the shell kybernet's drop_to_emergency execs after a correct password. It
@@ -870,6 +876,192 @@ fn do_conwait(want) {
     return 0;
 }
 
+# What the kernel says a traced process is doing: PTRACE_GET_SYSCALL_INFO's record, 88
+# bytes. The numbers in it are the native ones.
+var _SCI: u8[88];
+var _pid1_shown = 0;     # 1 at a syscall's entry, 2 at its exit, 0 at any other stop
+
+#ifdef CYRIUS_ARCH_X86
+enum FxPid1Wait { FX_EPOLL_NATIVE = 232; }    # epoll_wait
+#endif
+#ifdef CYRIUS_ARCH_AARCH64
+enum FxPid1Wait { FX_EPOLL_NATIVE = 22; }     # epoll_pwait, which is what epoll_wait becomes
+#endif
+enum FxSyscallInfo {
+    PTRACE_SYSCALL = 24;
+    PTRACE_DETACH = 17;
+    PTRACE_INTERRUPT = 0x4207;
+    PTRACE_GET_SYSCALL_INFO = 0x420E;
+    PTRACE_O_TRACESYSGOOD = 1;
+    SCI_NR = 24;           # at an entry; at an exit the return value is here
+    SCI_ARG0 = 32;
+}
+
+# Let PID 1 run to its next stop, and read what that is.
+fn pid1_step() {
+    if (syscall(FX_SYS_PTRACE, PTRACE_SYSCALL, 1, 0, 0) < 0) { return 0 - 1; }
+    var st[8];
+    store64(&st, 0);
+    if (sys_waitpid(1, &st, FX_WALL) != 1) { return 0 - 1; }
+    _pid1_shown = 0;
+    if (((load32(&st) >> 8) & 0xFF) != (5 | 0x80)) { return 0; }    # SIGTRAP | 0x80
+    if (syscall(FX_SYS_PTRACE, PTRACE_GET_SYSCALL_INFO, 1, 88, &_SCI) < 0) { return 0 - 1; }
+    _pid1_shown = load8(&_SCI) & 0xFF;
+    return 0;
+}
+
+# Is PID 1 about to ask for any child that has ended, waitpid(-1)?
+fn pid1_sweeps() {
+    if (_pid1_shown != 1 || load64(&_SCI + SCI_NR) != SYS_WAIT4) { return 0; }
+    if (load32(&_SCI + SCI_ARG0) == 0xFFFFFFFF) { return 1; }
+    return 0;
+}
+
+# Is it about to wait for events?
+fn pid1_waits() {
+    if (_pid1_shown == 1 && load64(&_SCI + SCI_NR) == FX_EPOLL_NATIVE) { return 1; }
+    return 0;
+}
+
+# Is it about to read its signalfd?
+fn pid1_reads_signals() {
+    if (_pid1_shown != 1 || load64(&_SCI + SCI_NR) != SYS_READ) { return 0; }
+    store8(&_NUMB + fmt_int_buf(load64(&_SCI + SCI_ARG0), &_NUMB), 0);
+    if (path_join3("/proc/1/fd/", &_NUMB, "") < 0) { return 0; }
+    var got = sys_readlink(&_PATH, &_VAL, 500);
+    if (got <= 0) { return 0; }
+    store8(&_VAL + got, 0);
+    return streq(&_VAL, "anon_inode:[signalfd]");
+}
+
+# The first process of `service`, waiting for one.
+fn pid_of(service) {
+    if (service == 0) { return 0 - 1; }
+    for (var i = 0; i < 1000; i = i + 1) {
+        if (service_procs(service) > 0) { return parse_uint(&_ST); }
+        sleep_ms(10);
+    }
+    return 0 - 1;
+}
+
+# Wait until process `pid` has ended and its parent has not taken its exit: state Z.
+fn await_unreaped(pid) {
+    for (var i = 0; i < 1000; i = i + 1) {
+        store8(&_NUMB + fmt_int_buf(pid, &_NUMB), 0);
+        if (path_join3("/proc/", &_NUMB, "/status") < 0) { return 0 - 1; }
+        if (read_into(&_PATH, &_ST, 8192) <= 0) { return 0 - 1; }
+        if (strstr(&_ST, "State:\tZ") >= 0) { return 0; }
+        sleep_ms(5);
+    }
+    return 0 - 1;
+}
+
+# Two processes that are no service's and that PID 1 has to reap: the one that forked them
+# is gone. Their pids into `pids`, 16 bytes. 0 when that was done.
+fn leave_two_orphans(pids) {
+    var fds[8];
+    if (sys_pipe(&fds) != 0) { return 0 - 1; }
+    var between = sys_fork();
+    if (between < 0) { return 0 - 1; }
+    if (between == 0) {
+        for (var i = 0; i < 2; i = i + 1) {
+            var pid = sys_fork();
+            if (pid == 0) { sys_exit(do_sleep(600)); }
+            store64(pids, pid);
+            if (sys_write(load32(&fds + 4), pids, 8) != 8) { sys_exit(3); }
+        }
+        sys_exit(0);
+    }
+    sys_close(load32(&fds + 4));
+    var st[8];
+    store64(&st, 0);
+    if (sys_waitpid(between, &st, 0) != between || load32(&st) != 0) { return 0 - 1; }
+    # Two writes that are both in the pipe by now, so one read has them.
+    var got = sys_read(load32(&fds), pids, 16);
+    sys_close(load32(&fds));
+    if (got != 16 || load64(pids) <= 0 || load64(pids + 8) <= 0) { return 0 - 1; }
+    return 0;
+}
+
+# ⚠ PID 1 IS STOPPED AT THE MOMENTS THAT MATTER, NOT RACED (standing rule 36). It asks
+# about each service's pid, then takes whatever child has ended with waitpid(-1) until
+# there is none. A service that ends in between is rare: two exits were lost that way in
+# 422 boots. Here all of it happens on every boot:
+#
+#   1. A SIGHUP arrives before each read of the signalfd. Its number is the lowest, so a
+#      PID 1 that takes one signal at a time serves SIGCHLD only when the SIGHUPs end.
+#      SIGNAL-READS says how many reads it took, and one is right.
+#   2. When every pid has been asked about and the first waitpid(-1) comes next, <killed>
+#      is killed, and <follower>, which exits 0 when that one is gone, ends as well.
+#      Whoever takes them there has their only exit status. Two orphans are killed with
+#      them. However many have ended, PID 1 can be sure of one SIGCHLD only, so this sweep
+#      has to take all four, which PID 1 reports as `reaped orphans: 2`. A sweep that stops
+#      earlier leaves zombies until some other child ends.
+#   3. When that sweep has found nothing more, or PID 1 waits for events again, <held> is
+#      killed, and <last> exits 0 with it. A second sweep behind the first would take them.
+#
+# Then PID 1 is let go. <killed> must be started again: KILLED-IS-BACK.
+fn do_reaprace() {
+    load_cgroup();
+    var ok = 0;
+    if (open_sink() >= 0) { ok = reaprace_run(); }
+    if (ok == 1) { emit_kv("DONE", "1"); }
+    # The boot is this service's to end, however it went: SIGTERM powers the board off.
+    if (sys_kill(1, SIGTERM) != 0) { return 3; }
+    return do_sleep(600);
+}
+
+fn reaprace_run() {
+    var killed = pid_of(argv_at(2));
+    var follower = pid_of(argv_at(3));
+    var held = pid_of(argv_at(4));
+    var last = pid_of(argv_at(5));
+    if (killed < 0 || follower < 0 || held < 0 || last < 0) { return 0; }
+    var orphans[16];
+    if (leave_two_orphans(&orphans) != 0) { return 0; }
+    if (syscall(FX_SYS_PTRACE, PTRACE_SEIZE, 1, 0, PTRACE_O_TRACESYSGOOD) < 0) { return 0; }
+    if (syscall(FX_SYS_PTRACE, PTRACE_INTERRUPT, 1, 0, 0) < 0) { return 0; }
+    var st[8];
+    if (sys_waitpid(1, &st, FX_WALL) != 1) { return 0; }
+
+    var reads = 0;
+    while (pid1_waits() == 0) { if (pid1_step() < 0) { return 0; } }
+    if (sys_kill(1, SIGCHLD) != 0) { return 0; }
+    while (pid1_sweeps() == 0) {
+        if (pid1_step() < 0) { return 0; }
+        if (pid1_reads_signals() == 1) {
+            # A PID 1 that never gets to SIGCHLD is let off after five, for the rest.
+            if (reads < 5) { sys_kill(1, SIGHUP); }
+            reads = reads + 1;
+        }
+    }
+    store8(&_NUMB + fmt_int_buf(reads, &_NUMB), 0);
+    emit_kv("SIGNAL-READS", &_NUMB);
+
+    if (sys_kill(killed, SIGKILL) != 0) { return 0; }
+    if (await_unreaped(killed) != 0 || await_unreaped(follower) != 0) { return 0; }
+    for (var i = 0; i < 2; i = i + 1) {
+        var orphan = load64(&orphans + i * 8);
+        if (sys_kill(orphan, SIGKILL) != 0 || await_unreaped(orphan) != 0) { return 0; }
+    }
+
+    # The sweep is over when waitpid(-1) has returned 0, and the next one is the moment. So
+    # is the wait for events, whatever came before it.
+    var over = 0;
+    while (over < 2) {
+        var sweeping = pid1_sweeps();
+        if (pid1_step() < 0) { return 0; }
+        if (sweeping == 1 && _pid1_shown == 2 && load64(&_SCI + SCI_NR) == 0) { over = 1; }
+        if (pid1_waits() == 1 || (over == 1 && pid1_sweeps() == 1)) { over = 2; }
+    }
+    if (sys_kill(held, SIGKILL) != 0) { return 0; }
+    if (await_unreaped(held) != 0 || await_unreaped(last) != 0) { return 0; }
+    if (syscall(FX_SYS_PTRACE, PTRACE_DETACH, 1, 0, 0) < 0) { return 0; }
+
+    if (pid_of(argv_at(2)) > 0) { emit_kv("KILLED-IS-BACK", "1"); } else { emit_kv("KILLED-IS-BACK", "0"); }
+    return 1;
+}
+
 # A character device node at `path`, 0600 root, in a parent made if it is missing.
 # dev_t's encoding for a major below 4096 and a minor below 256.
 fn do_mknod(path, major, minor) {
@@ -1009,5 +1201,6 @@ fn main() {
     }
     if (streq(mode, "conwait") == 1) { return do_conwait(parse_uint(argv_at(2))); }
     if (streq(mode, "until") == 1) { return do_until(argv_at(2)); }
+    if (streq(mode, "reaprace") == 1) { return do_reaprace(); }
     return 3;
 }

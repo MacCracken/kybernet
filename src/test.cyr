@@ -4287,13 +4287,168 @@ fn test_reaper_macros() {
 
 fn test_signal_buffer() {
     println("--- signal buffer ---");
-    # Verify the read_signal buffer is large enough (P(-1) fix)
-    # We can't easily test signalfd reads without root,
-    # but we can verify an Err is returned on an invalid fd
-    var r_t, r_v = read_signal(0 - 1);
-    assert(is_err_result(r_t) == 1, "read_signal(-1) is Err");
+    var r_t, r_v = read_signals(0 - 1);
+    assert(is_err_result(r_t) == 1, "read_signals(-1) is Err");
     # The errno survives the trip (1.7.0) - an Option could only say "nothing".
-    assert_eq(r_v, EBADF, "read_signal(-1) reports EBADF");
+    assert_eq(r_v, EBADF, "read_signals(-1) reports EBADF");
+
+    # 1.13.0: whatever waits comes in one read, so no kind of signal waits for another to
+    # stop arriving. A pipe stands in for the signalfd: records of 128 bytes, the number
+    # first.
+    var fds[8];
+    assert_eq(sys_pipe(&fds), 0, "signals: pipe created");
+    var info[256];
+    memset(&info, 0, 256);
+    store32(&info, SIGHUP);
+    store32(&info + 128, SIGCHLD);
+    sys_write(load32(&fds + 4), &info, 256);
+    var w_t, w_v = read_signals(load32(&fds));
+    assert(is_ok(w_t) == 1, "signals: a read of two is Ok");
+    assert_eq(w_v, 2, "signals: and says two");
+    assert_eq(signal_at(0), SIGHUP, "signals: the first is SIGHUP");
+    assert_eq(signal_at(1), SIGCHLD, "signals: SIGCHLD came with it");
+    sys_write(load32(&fds + 4), &info, 4);
+    var s_t, s_v = read_signals(load32(&fds));
+    assert(is_err_result(s_t) == 1, "signals: part of a record is Err");
+    assert_eq(s_v, EIO, "signals: with EIO");
+    sys_close(load32(&fds));
+    sys_close(load32(&fds + 4));
+    return 0;
+}
+
+# A child that ends at once: with exit(code), or by a signal for a negative code.
+fn _t_ending_child(code) {
+    var pid = sys_fork();
+    if (pid == 0) {
+        if (code < 0) { sys_kill(sys_getpid(), SIGKILL); }
+        sys_exit(code);
+    }
+    return pid;
+}
+
+# reap_child, waiting for a child to end first. The bound is for a suite that is broken.
+fn _t_reap(init, names, out) {
+    for (var t = 0; t < 2000; t = t + 1) {
+        var pid = reap_child(init, names, out);
+        if (pid > 0) { return pid; }
+        sleep_ms(5);
+    }
+    return 0;
+}
+
+# Give the service `name` a process that ends with `code`, as argonaut's start would.
+fn _t_run(init, name, code) {
+    var ms = init_get_service(init, name);
+    var pid = _t_ending_child(code);
+    managed_svc_set_pid(ms, pid);
+    managed_svc_set_state(ms, STATE_RUNNING);
+    proc_table_insert(svc_def_name(managed_svc_def(ms)), pid);
+    return pid;
+}
+
+# Does `log` hold, as record `at`, `event` of the service "kyb-t-svc"?
+fn _t_recorded(log, at, event) {
+    if (at >= audit_log_len(log)) { return 0; }
+    var entry = vec_get(audit_log_entries(log), at);
+    if (str_eq_cstr(audit_entry_service(entry), "kyb-t-svc") == 0) { return 0; }
+    return str_eq_cstr(audit_entry_action(entry), event);
+}
+
+# 1.13.0 — an exit that waitpid(-1) returns is given back to its service with its status.
+# argonaut's own sweep throws the status away, and the service was then never restarted.
+fn test_service_exits() {
+    println("--- exits of services ---");
+    var cfg = config_set_boot_mode(argonaut_config_default(), BOOT_RECOVERY);
+    vec_push(config_services(cfg), svc_def_new(str_from("kyb-t-other"), str_from("o"), str_from("/bin/o")));
+    var sd = svc_def_new(str_from("kyb-t-svc"), str_from("s"), str_from("/bin/s"));
+    svc_def_set_restart_policy(sd, RESTART_ON_FAILURE);
+    vec_push(config_services(cfg), sd);
+    var init = argonaut_init_new(cfg);
+    proc_table_init();
+    var names = init_service_names(init);
+    var ms = init_get_service(init, "kyb-t-svc");
+    var out[16];
+
+    assert_eq(reap_child(init, names, &out), 0, "exit: no child, nothing to reap");
+
+    var pid = _t_run(init, "kyb-t-svc", 0);
+    assert(pid > 0, "exit: fork");
+    if (pid <= 0) { return 0; }
+    assert_eq(_t_reap(init, names, &out), pid, "exit: the child is reaped");
+    assert_eq(load64(&out), ms, "exit: and is that service's");
+    assert_eq(load64(&out + 8), 0, "exit: with its code, 0");
+    assert_eq(load64(record_service_exit(init, ms, 0)), CRASH_IGNORE, "exit: a clean end is not restarted on-failure");
+    assert_eq(managed_svc_state(ms), STATE_STOPPED, "exit: the record says stopped");
+    assert_eq(managed_svc_pid(ms), 0, "exit: and holds no pid");
+    assert_eq(proc_table_has(svc_def_name(sd)), 0, "exit: nor does the process table");
+
+    pid = _t_run(init, "kyb-t-svc", 3);
+    # At the limit, where the policy gives up unless the count is cleared before it is asked.
+    managed_svc_set_restarts(ms, load64(svc_def_restart_config(sd)));
+    # A machine that has just booted has not been up for as long as the restart window.
+    while (monotonic_ms() <= RESTART_STABLE_MS) { sleep_ms(50); }
+    managed_svc_set_started(ms, monotonic_ms() - RESTART_STABLE_MS);
+    assert_eq(_t_reap(init, names, &out), pid, "exit: a failed one is reaped");
+    assert_eq(load64(&out + 8), 3, "exit: with its code, 3");
+    var action = record_service_exit(init, ms, 3);
+    assert_eq(managed_svc_restarts(ms), 0, "exit: a run this long clears the restart count");
+    assert_eq(load64(action), CRASH_RESTART, "exit: a failure is restarted");
+    assert(load64(action + 8) > 0, "exit: after a delay");
+    assert_eq(managed_svc_state(ms), STATE_FAILED, "exit: the record says failed");
+
+    var spent = alloc_used();
+    pid = _t_run(init, "kyb-t-svc", 0 - 1);
+    assert_eq(_t_reap(init, names, &out), pid, "exit: a killed one is reaped");
+    assert_eq(load64(&out), ms, "exit: a killed one is that service's too");
+    assert_eq(load64(&out + 8), 0 - 1, "exit: with -1, which no exit() can give");
+    assert_eq(load64(record_service_exit(init, ms, 0 - 1)), CRASH_RESTART, "exit: a killed one is restarted");
+    assert_eq(alloc_used() - spent, 0, "exit: none of it spends arena (rule 23)");
+
+    # A service that named another process with MAINPID=: the end of either is its end.
+    pid = _t_run(init, "kyb-t-svc", 4);
+    managed_svc_set_pid(ms, 0x3FFFFF);
+    assert_eq(_t_reap(init, names, &out), pid, "exit: the process argonaut started is reaped");
+    assert_eq(load64(&out), ms, "exit: and known by the process table");
+    pid = _t_ending_child(5);
+    managed_svc_set_pid(ms, pid);
+    assert_eq(_t_reap(init, names, &out), pid, "exit: the process it named is reaped");
+    assert_eq(load64(&out), ms, "exit: and known by the record");
+    record_service_exit(init, ms, 5);
+
+    pid = _t_ending_child(6);
+    assert_eq(_t_reap(init, names, &out), pid, "exit: a child of nobody is reaped");
+    assert_eq(load64(&out), 0, "exit: and is no service's");
+
+    # An init that keeps its audit log in memory, to look at it.
+    var kept = argonaut_init_new(config_set_audit_retain(argonaut_config_default(), 1));
+    var log = init_audit_log(kept);
+    var recorded = audit_log_len(log);
+    record_service_exit(kept, ms, 3);
+    assert_eq(audit_log_len(log), recorded + 1, "exit: the audit log has it");
+    assert(_t_recorded(log, recorded, "CrashDetected") == 1, "exit: a failure is recorded as a crash");
+    record_service_exit(kept, ms, 0);
+    assert(_t_recorded(log, recorded + 1, "Stopped(0)") == 1, "exit: a clean end is recorded as a stop");
+
+    # And one with audit_persist: its records must be in the file when that is opened again.
+    var path = "/tmp/kyb-t-audit.patra";
+    sys_unlink(path);
+    var on_disk = config_set_audit_persist(argonaut_config_default(), 1);
+    config_set_audit_path(on_disk, str_from(path));
+    var writer = argonaut_init_new(on_disk);
+    assert(init_audit_log_persistent(writer) != 0, "exit: an audit log on disk");
+    if (init_audit_log_persistent(writer) == 0) { return 0; }
+    record_service_exit(writer, ms, 3);
+    record_service_exit(writer, ms, 0);
+    audit_log_close_persistent(init_audit_log_persistent(writer));
+    var reader = audit_log_open_persistent(str_from(path));
+    assert(reader != 0, "exit: it opens again, so its chain is whole");
+    if (reader != 0) {
+        assert_eq(audit_log_len(pal_chain(reader)), 2, "exit: with one record for each exit");
+        assert(_t_recorded(pal_chain(reader), 0, "CrashDetected") == 1, "exit: the crash is on disk");
+        assert(_t_recorded(pal_chain(reader), 1, "Stopped(0)") == 1, "exit: and so is the clean end");
+        audit_log_close_persistent(reader);
+    }
+    sys_unlink(path);
     return 0;
 }
 
@@ -4723,6 +4878,7 @@ fn main() {
     test_eventloop_setup_full();
     test_reaper_macros();
     test_signal_buffer();
+    test_service_exits();
     test_cgroup_extended();
     test_cgroup_path_cache();
     test_edge_boot_pcr_parser();
